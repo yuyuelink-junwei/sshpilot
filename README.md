@@ -2,10 +2,15 @@
 
 一个可直接运行的 Web 应用：在浏览器里连 SSH 服务器，开真实终端，点选 **sing-box / Docker / SSH / FTP·SFTP / SMB / 文件 / 系统 / 日志 / 网络** 九组共 **112 条**快捷指令，填参数即出命令，一键在目标机上执行或写入终端。
 
+还带**多账号体系**（每个账号的主机、指令、审计互相隔离）、**自定义指令**（自己加命令模板，跟着账号同步保存）和**资源监控**（CPU / 内存 / 网络 / 磁盘 / 负载）。
+
 - 后端：Python 3 标准库 + paramiko（`http.server` + 自写 WebSocket，无 Web 框架）
 - 前端：原生 HTML/CSS/JS，无构建步骤；终端为自研 VT100/ANSI 子集实现
-- 数据库：SQLite（首次启动自动建表并种入演示主机）
+- 数据库：SQLite（首次启动自动建表、创建管理员并种入演示主机）
 - 凭据：Fernet（AES-128-CBC + HMAC）加密落库，密钥在 `data/secret.key`
+- 账号：密码 PBKDF2-HMAC-SHA256（18 万轮）加盐存储，会话用 HttpOnly Cookie
+
+> 首次启动会自动创建管理员 **admin / admin888**，请登录后立刻在「账号」里改密码。
 
 ---
 
@@ -200,7 +205,71 @@ http://127.0.0.1:8790/?host=1&term=1        # 直接开终端
 
 ---
 
-## 3. 快捷指令库（112 条）
+## 3. 账号、自定义指令与监控
+
+### 3.1 账号与数据隔离
+
+首次启动自动创建管理员 **admin / admin888**（启动日志会提示）。登录后侧栏左下角
+显示当前账号，点它可改密码或退出。
+
+- 注册：登录页切到「注册」标签即可自助注册，用户名 3-24 位字母数字，密码至少 6 位
+- 密码：PBKDF2-HMAC-SHA256（18 万轮）+ 随机盐，数据库里绝无明文
+- 会话：登录成功下发 `sp_session`（HttpOnly + SameSite=Lax，14 天）；改密码会踢掉其它设备
+- **隔离**：主机、自定义指令、审计日志、个人设置（只读模式、字号等）全部带 `user_id`，
+  A 账号看不到也用不了 B 账号的任何东西——连主机 id 都拿不到，直接请求会返回 404
+- 会话列表也按账号过滤，不会看到别人的 SSH 连接
+
+> 旧版本创建的数据库会在启动时自动补齐 `user_id` 列，历史主机与设置归到第一个账号名下，
+> 不会丢数据。
+
+### 3.2 自定义指令（我的指令）
+
+底部指令栏右侧的 **「＋ 指令」** 可以新增自己的命令模板，保存后归入「我的指令」分组，
+只对自己可见，随账号同步（换设备登录同一账号即可看到）。
+
+编辑器支持：
+
+| 字段 | 说明 |
+|---|---|
+| 标题 / 说明 | 卡片上显示的名称与一句话解释 |
+| 平台 | Linux / Windows / 通用（用于筛选） |
+| 分组标签 | 便于分类，默认 `custom` |
+| 命令模板 | 支持多行；参数写 `{name}`，条件块写 `{?flag}...{/flag}` |
+| 参数定义 | JSON 数组，例如 `[{"name":"svc","label":"服务名","default":"nginx","type":"text"}]` |
+| 标签 | 逗号分隔，参与搜索 |
+| 危险标记 | 勾选后执行前二次确认 |
+
+参数类型支持 `text` / `int` / `choice` / `bool` / `password`；`choice` 需给 `choices` 数组，
+`bool` 参数要配合 `{?flag}...{/flag}` 条件块使用。
+
+保存时服务端会校验：标题非空、命令非空、参数名必须是 `小写字母开头 + 小写字母/数字/下划线`、
+命令里引用了但没声明的参数会被拒绝、`{Bad-Name}` 这类写错的花括号也会被拦下来提示。
+
+自定义指令卡片带绿色「我的」角标，点角标或双击卡片进入编辑；右上角也能删。
+每个账号最多 200 条。
+
+### 3.3 资源监控
+
+右侧面板「监控」页签，对当前选中主机实时采集：
+
+- **CPU**：总使用率（两次采样差值算出）、核数、user / system / iowait 占比
+- **负载**：1 / 5 / 15 分钟，并按核数换算成进度条
+- **内存 / Swap**：已用、总量、百分比
+- **网络**：上下行实时速率（字节/秒），按两次采样差值除以时间间隔得出
+- **磁盘**：各挂载点已用 / 总量 / 百分比（跳过 tmpfs 等虚拟文件系统）
+- **进程**：CPU 占用最高的几个进程
+- **其他**：主机名、运行时长
+
+实现方式是**一次 SSH exec 读 `/proc`**（`/proc/stat`、`/proc/meminfo`、`/proc/net/dev`、
+`df`、`ps`），在服务端解析并算差值，所以只需要一条命令、对目标机没有额外依赖。
+
+- 默认每 3 秒刷新，可在面板上关掉「自动刷新」或点 `⟳` 手动刷新
+- 切换主机时自动重新采集
+- 非 Linux 主机（读不到 `/proc`）会提示「暂不支持资源采集」，不会报错
+
+---
+
+## 4. 快捷指令库（112 条）
 
 | 分组 | 条数 | 内容举例 |
 |---|---|---|
@@ -240,7 +309,7 @@ X("dk:ps", "docker", "容器总览",
 
 ---
 
-## 4. 目录结构
+## 5. 目录结构
 
 ```
 sshpilot/
@@ -253,20 +322,23 @@ sshpilot/
   放行防火墙.bat          上一项的提权包装（双击即用）
   start.bat              Windows 一键启动（含测试 sshd）
   sshpilot/
-    presets.py           112 条快捷指令 + 渲染内核
+    presets.py           112 条内置指令 + 自定义指令校验/合并 + 渲染内核
     sshpool.py           SSH 会话池：交互 PTY / 一次性 exec / SFTP
-    server.py            HTTP + WebSocket 路由 + 访问认证
+    metrics.py           远端资源采集（一次 exec 读 /proc，服务端算差值）
+    server.py            HTTP + WebSocket 路由 + 两层认证
     ws.py                RFC6455 WebSocket 服务端
-    store.py             SQLite：主机、审计、设置
+    store.py             账号/会话/主机/自定义指令/审计/设置（按 user_id 隔离）
     crypto.py            凭据加密（Fernet，缺失时降级并提示）
   web/
-    index.html           页面骨架（桌面三栏 + 移动端顶栏/按键条）
+    index.html           页面骨架（登录页 + 桌面三栏 + 移动端顶栏/按键条）
     app.css              深色主题、响应式断点、终端网格样式
-    app.js               自研终端模拟器 + 主机/指令/文件/审计交互
+    app.js               自研终端模拟器 + 账号/主机/指令/文件/监控交互
   tests/
     check_presets.py     指令库结构审计
-    smoke.py             API + WebSocket 冒烟（49 项）
+    accounts_check.py    账号体系与数据隔离（41 项）
+    smoke.py             API + WebSocket 冒烟（50 项）
     ui_probe.py          桌面浏览器 UI 验证（21 项）
+    ui_accounts_check.py 登录页/账号菜单/指令编辑器/监控面板（27 项）
     term_check.py        终端渲染一致性（27 项）
     ssh_session.py       真实 SSH 会话（13 项）
     ui_contrast.py       输入框对比度 + Tab 补全（11 项）
@@ -282,28 +354,40 @@ sshpilot/
 
 ---
 
-## 5. API
+## 6. API
 
-设置了访问口令时，所有接口都需带 `Authorization: Basic base64(任意用户名:口令)`，
-或 `?token=口令`，或认证后拿到的 `sp_auth` Cookie。
+两层认证：
+
+1. **部署层**（可选）：设置了 `--password` 时，所有请求都要带
+   `Authorization: Basic base64(任意用户名:口令)` 或 `?token=口令`，通过后下发 `sp_auth` Cookie
+2. **应用层**（必定启用）：除 `/api/login`、`/api/register`、`/api/me` 外，
+   所有接口都需要登录后的 `sp_session` Cookie，且只能操作自己账号的数据
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| POST | `/api/register` | 注册并自动登录 |
+| POST | `/api/login` | 登录，下发会话 Cookie |
+| POST | `/api/logout` | 退出并吊销会话 |
+| GET | `/api/me` | 当前账号（未登录返回 `logged_in:false`） |
+| POST | `/api/password` | 修改密码（会踢掉其它设备会话） |
 | GET | `/api/state` | 主机、会话、指令库、设置、引擎信息 |
 | POST | `/api/hosts` | 新增/更新主机（凭据加密，不回显） |
 | DELETE | `/api/hosts/{id}` | 删除主机 |
 | POST | `/api/hosts/{id}/test` | 连接测试（返回 banner 与耗时） |
-| GET | `/api/presets?q=&group=&os=` | 指令检索 |
-| GET | `/api/presets/{id}` | 指令详情 + 默认值 + 预览 |
+| GET | `/api/presets?q=&group=&os=` | 指令检索（内置 + 我的指令） |
+| GET | `/api/presets/{id}` | 指令详情 + 默认值 + 预览（自定义用 `u{uid}:{n}`） |
 | POST | `/api/presets/render` | 渲染模板（返回命令与缺失参数） |
+| POST | `/api/presets/custom` | 新增/更新自定义指令 |
+| DELETE | `/api/presets/custom/{id}` | 删除自定义指令 |
 | POST | `/api/exec` | 一次性执行（带超时、只读拦截、审计） |
+| GET | `/api/metrics?host_id=` | 资源监控（CPU / 内存 / 网络 / 磁盘 / 负载 / 进程） |
 | GET | `/api/files?host_id=&path=` | SFTP 列目录 |
 | GET | `/api/files/download?host_id=&path=` | 下载（带 Content-Disposition） |
 | POST | `/api/files/upload` | 上传（base64，≤128 MiB） |
 | POST | `/api/files/mutate` | mkdir / rmdir / delete / rename |
-| GET | `/api/audit` | 审计日志 |
-| POST | `/api/settings` | 只读模式、危险确认、字号 |
-| GET | `/api/sessions` | 活动会话 |
+| GET | `/api/audit` | 审计日志（仅本账号） |
+| POST | `/api/settings` | 只读模式、危险确认、字号、监控间隔 |
+| GET | `/api/sessions` | 活动的 SSH 会话（仅本账号） |
 | WS | `/ws/term?host_id=&cols=&rows=` | 交互终端（JSON 帧：`in` / `out` / `resize` / `close`） |
 
 WebSocket 帧格式：
@@ -315,10 +399,28 @@ WebSocket 帧格式：
 {"t":"closed","reason":"远端结束"}
 ```
 
+`/api/metrics` 返回示例（网络速率为两次采样差值，首次调用为 0）：
+
+```json
+{
+  "ok": true, "hostname": "web-01", "uptime": 86400, "at": 1797263978,
+  "cpu": {"pct": 12.5, "cores": 4, "detail": {"user": 8.1, "system": 3.2, "iowait": 0.4, "steal": 0}},
+  "load": [0.32, 0.28, 0.25],
+  "mem": {"total": 8589934592, "used": 3221225472, "avail": 5368709120, "pct": 37.5},
+  "swap": {"total": 2147483648, "free": 2147483648, "pct": 0.0},
+  "net": {"rx_bps": 12345, "tx_bps": 6789, "ifaces": ["eth0"]},
+  "disks": [{"fs": "/dev/sda1", "mount": "/", "total": 53687091200, "used": 21474836480, "avail": 32212254720, "pct": 40.0}],
+  "top": [{"cpu": 12.3, "mem": 2.1, "name": "nginx"}]
+}
+```
+
 ---
 
-## 6. 安全设计
+## 7. 安全设计
 
+- **账号体系**：密码 PBKDF2-HMAC-SHA256（18 万轮）加盐存储；会话 `sp_session` 为 HttpOnly + SameSite=Lax，14 天有效；改密码吊销该账号全部会话
+- **数据隔离**：主机、自定义指令、审计、设置全部按 `user_id` 过滤，跨账号访问直接 404（连非法 id 的存在性都不暴露）
+- **登录防枚举**：用户名不存在与密码错误返回同一提示，且失败固定延时 0.12s
 - **访问认证**：监听非回环地址时默认启用 HTTP Basic（用户名任意，密码为 `--password` 或自动生成的口令）；认证通过后下发 `sp_auth` HttpOnly Cookie，供 WebSocket 握手复用
 - **凭据加密**：密码 / 私钥内容经 Fernet 加密后入库，接口从不回显；`data/secret.key` 权限收紧到 600
 - **主机指纹**：采用 `AutoAddPolicy`（首次信任），生产建议换成已知 hosts 白名单校验
@@ -332,7 +434,7 @@ WebSocket 帧格式：
 
 ---
 
-## 7. 测试
+## 8. 测试
 
 ```powershell
 # 1) 指令库结构审计（不需要服务）
@@ -367,31 +469,39 @@ python tests/scrollback_check.py
 # 10) 大输出性能（3000 行同步写入 / seq 5000，9 项）
 python tests/perf_check.py
 
-# 11) PTY 与补全诊断（直连 SSH，打印 stty size 与 readline 原始字节）
+# 11) 账号体系（注册/登录/隔离/自定义指令/监控接口，41 项）
+python tests/accounts_check.py
+
+# 12) 账号相关界面（登录页/账号菜单/指令编辑器/监控面板，27 项）
+python tests/ui_accounts_check.py
+
+# 13) PTY 与补全诊断（直连 SSH，打印 stty size 与 readline 原始字节）
 python tests/pty_probe.py
 ```
 
 当前结果：
 
 - `check_presets.py`：112 条指令、9 个分组，占位符/条件块/枚举默认值/花括号保留 全部通过
-- `smoke.py`：**49 项断言通过**（含 401/Basic/?token= 认证分支、主机 CRUD、渲染、exec、只读拦截、SFTP 全操作、审计、静态资源、路径穿越、WebSocket 终端）
-- `ui_probe.py`：**21 项断言通过**（三栏渲染、112 张卡片、深链接、终端连接与回显、参数联动、执行结果、文件面板、无 JS 异常）
+- `accounts_check.py`：**41 项断言通过**（未登录 401、admin 登录、数据隔离、跨账号 404、自定义指令增删改渲染、改密踢会话、登出失效、监控字段）
+- `smoke.py`：**50 项断言通过**（含 401/Basic/?token= 认证分支、主机 CRUD、渲染、exec、只读拦截、SFTP 全操作、审计、静态资源、路径穿越、WebSocket 终端）
+- `ui_accounts_check.py`：**27 项断言通过**（登录页与注册切换、错误提示、侧栏账号、账号菜单、指令编辑器保存与删除、监控面板渲染）
+- `ui_probe.py`：**21 项断言通过**（三栏渲染、指令卡片、深链接、终端连接与回显、参数联动、执行结果、文件面板、无 JS 异常）
 - `term_check.py`：**27 项断言通过**（字宽测量、中文占两列、`\r\n` 时序、SGR 时序、备用屏、光标定位、输入法层）
 - `ssh_session.py`：**13 项断言通过**（真机 bash：提示符对齐、长命令折行不越界、中文回显、颜色解析、resize）
 - `ui_contrast.py`：**11 项断言通过**（输入框对比度 ≥ 4.5:1、placeholder 可见、单次 Tab 列出候选、Shift+Tab 序列）
 - `mobile_check.py`：**85 项断言通过**（7 种视口零横向溢出、抽屉开合、按键条 ≥36px、面板不遮挡按键条、移动端 Tab 触发远端补全）
 - `scrollback_check.py`：**17 项断言通过**（历史入 DOM、能滚到最早一行、翻历史不拽回底部、回到底部按钮、`ESC[3J` 清空、容量上限）
 - `perf_check.py`：**9 项断言通过**（`seq 1 5000` 完整到达且耗时 ~200ms，历史 DOM 与缓冲一致）
-- `lan_check.py`：内网 IP 上无凭据 401、带口令 200、WS 握手 101、终端命令回显 全部通过
+- `lan_check.py`：内网 IP 上无凭据 401、登录后 200、WS 握手 101、终端命令回显 全部通过
 
 ---
 
-## 8. 终端实现说明（重要）
+## 9. 终端实现说明（重要）
 
 终端是自研的 VT100/ANSI 子集，没有用 xterm.js。它对以下几件事有严格要求，
 任何一项出错都会表现为「显示错乱 / 提示符位置不对」：
 
-### 8.1 字符宽度必须在挂载后测量
+### 9.1 字符宽度必须在挂载后测量
 
 ```js
 _measure() {  // 只在元素已进入 DOM 且有布局时调用
@@ -405,7 +515,7 @@ _measure() {  // 只在元素已进入 DOM 且有布局时调用
 `root@junwei_docker:/etc#` 位置偏移的根因。测量结果会写回 CSS 变量 `--char-h`，
 保证每行实际高度与坐标计算完全一致。
 
-### 8.2 控制字符前必须先结算文本
+### 9.2 控制字符前必须先结算文本
 
 ```js
 if (ch === "\r" || ch === "\n" || ...) {
@@ -418,26 +528,26 @@ if (ch === "\r" || ch === "\n" || ...) {
 bash 的 echo 是一帧 `cd /etc\r\n`。如果先执行换行再刷文本，
 `cd /etc` 会被写到下一行行首，与新的提示符粘在一起。
 
-### 8.3 转义序列同理
+### 9.3 转义序列同理
 
 `\x1b[31mRED\x1b[0m` 必须先把 `RED` 用红色落屏，再处理复位，否则颜色会串到前一段文字。
 
-### 8.4 中文宽字符占两列
+### 9.4 中文宽字符占两列
 
 CJK 字符按 2 列处理，右半格标记 `cont=1` 且不参与渲染；覆盖宽字符时会把另一半也清掉，
 避免残影。未处理会导致整行错位。
 
-### 8.5 备用屏
+### 9.5 备用屏
 
 进入 `\x1b[?1049h`（vim / top / less）时保存主屏并切到空白屏，退出时恢复，
 否则 TUI 会叠在历史输出上。
 
-### 8.6 输入法
+### 9.6 输入法
 
 终端用一个隐藏 `<textarea>` 承接输入：只有可编辑元素才会触发 `composition` 事件，
 否则中文输入法上屏的汉字收不到。候选窗位置跟随光标 `transform`。
 
-### 8.7 Tab 补全
+### 9.7 Tab 补全
 
 远端 bash 的补全由 readline 负责，但有两个体验问题：
 
@@ -450,7 +560,7 @@ CJK 字符按 2 列处理，右半格标记 `cont=1` 且不参与渲染；覆盖
 
 另外支持 `Shift+Tab`（发送 `ESC[Z`，反向补全）。
 
-### 8.8 回滚缓冲（向上翻历史）
+### 9.8 回滚缓冲（向上翻历史）
 
 滚出视口的行不会丢：`_scrollUp()` 把被顶掉的行**按已渲染的 HTML** 存进 `history`
 （保留颜色，比存 cells 对象省一个数量级内存），由 `.term-history` 容器渲染，
@@ -471,17 +581,17 @@ CJK 字符按 2 列处理，右半格标记 `cont=1` 且不参与渲染；覆盖
 
 右侧浮出「↓ 回到底部」按钮，向上翻历史时出现，点一下回到底并隐藏。
 
-### 8.9 已支持的序列
+### 9.9 已支持的序列
 
 `A B C D E F G d H f J K L M P @ X S T m r h l n c`、OSC 标题、`7/8` 保存恢复、
 DECAWM/光标显隐/备用屏私有模式、256 色与真彩色、DSR 光标位置回报。
 
-### 8.10 已知边界
+### 9.10 已知边界
 
 鼠标事件（`?1000h` 等）、自定义键位表、图像协议（sixel/kitty）未实现；
 极少数依赖这些特性的 TUI 仍可能显示异常。
 
-## 9. 其他限制
+## 10. 其他限制
 
 1. 上传走 base64 JSON，单文件上限 128 MiB；超过请用 SFTP 快捷指令里的 `sftp -b` / `rsync`。
 2. 一次性 exec 为非 PTY 通道，`top`、`vim` 这类需要终端的命令请用交互终端或「写入终端」。

@@ -180,6 +180,59 @@ def read_token() -> str:
         return ""
 
 
+def ensure_login(cdp, port: int, user: str = "", password: str = "") -> bool:
+    """让浏览器带上应用层会话 Cookie。
+
+    先访问一次带 Basic token 的地址（拿到 sp_auth），
+    再在页面里 fetch /api/login 建立 sp_session。
+    """
+    token = read_token()
+    user = user or os.environ.get("SSHPILOT_USER", "admin")
+    password = password or os.environ.get("SSHPILOT_PASS", "admin888")
+    q = f"?token={token}" if token else ""
+    cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{port}/{q}"})
+    time.sleep(1.2)
+    try:
+        ok = cdp.eval(
+            "(async () => {"
+            "  const r = await fetch('/api/login', {method:'POST',"
+            "    headers:{'Content-Type':'application/json'},"
+            f"    body: JSON.stringify({{username:{json.dumps(user)},"
+            f" password:{json.dumps(password)}}})}});"
+            "  return r.ok;"
+            "})()"
+        )
+    except Exception:
+        ok = False
+    return bool(ok)
+
+
+def http_login(base: str, token: str = "", user: str = "", password: str = "") -> str:
+    """用 urllib 登录，返回可放进请求头的 Cookie 串（sp_auth + sp_session）。"""
+    import base64 as _b64
+    user = user or os.environ.get("SSHPILOT_USER", "admin")
+    password = password or os.environ.get("SSHPILOT_PASS", "admin888")
+    cookies = []
+    if token:
+        cookies.append("sp_auth=" + __import__("hashlib").sha256(
+            ("sshpilot-cookie:" + token).encode()).hexdigest()[:32])
+    body = json.dumps({"username": user, "password": password}).encode()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Basic " + _b64.b64encode(
+            f"sshpilot:{token}".encode()).decode()
+    req = urllib.request.Request(base + "/api/login", data=body, headers=headers,
+                                 method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            sc = r.headers.get("Set-Cookie") or ""
+            if "sp_session=" in sc:
+                cookies.append(sc.split(";")[0])
+    except Exception:
+        pass
+    return "; ".join(cookies)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8790)
@@ -195,8 +248,11 @@ def main():
         sep = "&" if extra else "?"
         return f"{base}/?host={host_id}{sep}{extra.lstrip('&')}{auth_q}"
 
-    with urllib.request.urlopen(base + "/api/state" +
-                               (f"?token={token}" if token else ""), timeout=10) as r:
+    cookie = http_login(base, token)
+    with urllib.request.urlopen(
+            urllib.request.Request(base + "/api/state",
+                                   headers=({"Cookie": cookie} if cookie else {})),
+            timeout=10) as r:
         st = json.load(r)
     host = (next((h for h in st["hosts"] if h["host"] == "127.0.0.1"), None)
             or (st["hosts"][0] if st["hosts"] else None))
@@ -230,6 +286,7 @@ def main():
         cdp = CDP(port)
         cdp.call("Page.enable")
         cdp.call("Runtime.enable")
+        ensure_login(cdp, args.port)
         cdp.call("Page.navigate", {"url": nav("preset=sbx:install")})
         cdp.wait_for("document.readyState === 'complete'", 15)
         check("页面加载完成", True)
@@ -239,8 +296,9 @@ def main():
         check("指令卡片 112 张",
               cdp.wait_for("document.querySelectorAll('.preset-card').length === 112", 10),
               str(cdp.eval("document.querySelectorAll('.preset-card').length")))
-        check("分组下拉 9 组",
-              cdp.eval("document.querySelectorAll('#presetGroup option').length") == 10)
+        opt_count = cdp.eval("document.querySelectorAll('#presetGroup option').length")
+        check("分组下拉含全部内置组 + 我的指令",
+              opt_count >= 11, str(opt_count))
         check("引擎信息显示", "paramiko" in (cdp.eval("document.querySelector('#engineHint').textContent") or ""),
               str(cdp.eval("document.querySelector('#engineHint').textContent")))
 

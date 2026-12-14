@@ -33,8 +33,15 @@
     </div>
 
     <footer class="side-foot">
-      <button id="btnAudit" class="ghost">审计日志</button>
-      <button id="btnSettings" class="ghost">设置</button>
+      <div class="user-chip" id="userChip">
+        <span class="avatar" id="userAvatar">?</span>
+        <span class="who"><b id="userName">未登录</b><small id="userRole">—</small></span>
+        <button id="btnUserMenu" class="icon" title="账号">⋯</button>
+      </div>
+      <div class="foot-btns">
+        <button id="btnAudit" class="ghost">审计日志</button>
+        <button id="btnSettings" class="ghost">设置</button>
+      </div>
     </footer>
   </aside>
 
@@ -69,6 +76,7 @@
         <option value="linux">Linux</option>
         <option value="windows">Windows</option>
       </select>
+      <button id="btnNewPreset" class="primary" title="新增自定义指令">＋ 指令</button>
     </div>
     <div id="presetList" class="preset-list"></div>
 
@@ -87,11 +95,12 @@
     </div>
   </main>
 
-  <!-- 右栏：参数 / 文件 -->
+  <!-- 右栏：参数 / 文件 / 监控 -->
   <aside class="panel">
     <nav class="panel-tabs">
       <button class="active" data-panel="run">执行</button>
       <button data-panel="files">文件</button>
+      <button data-panel="monitor">监控</button>
     </nav>
 
     <section class="panel-body" id="panelRun">
@@ -108,6 +117,20 @@
       </div>
       <div id="filePath" class="file-path">/</div>
       <div id="fileList" class="file-list"></div>
+    </section>
+
+    <section class="panel-body hidden" id="panelMonitor">
+      <div class="mon-head">
+        <span id="monTarget" class="muted">未选择主机</span>
+        <span class="grow"></span>
+        <label class="mon-auto">
+          <input type="checkbox" id="monAuto" checked /> 自动刷新
+        </label>
+        <button id="btnMonRefresh" class="ghost" title="立即刷新">⟳</button>
+      </div>
+      <div id="monBody" class="mon-body">
+        <div class="empty">选择主机后查看 CPU / 内存 / 网络 / 磁盘</div>
+      </div>
     </section>
   </aside>
 </div>
@@ -148,6 +171,94 @@
     <div class="modal-actions">
       <button id="infoClose" class="ghost">关闭</button>
     </div>
+  </div>
+</div>
+
+  <!-- 自定义指令编辑 -->
+<div id="modalPreset" class="modal hidden">
+  <div class="modal-card wide-card">
+    <h2 id="presetModalTitle">新增指令</h2>
+    <div class="grid2">
+      <label class="wide">标题<input id="pTitle" placeholder="例如：重启 nginx" maxlength="60" /></label>
+      <label class="wide">说明<input id="pDesc" placeholder="一句话解释这条指令做什么" maxlength="200" /></label>
+      <label>平台
+        <select id="pOs">
+          <option value="linux">Linux</option>
+          <option value="windows">Windows</option>
+          <option value="any">通用</option>
+        </select>
+      </label>
+      <label>分组标签<input id="pGroup" placeholder="custom" value="custom" maxlength="24" /></label>
+      <label class="wide">命令模板
+        <textarea id="pCmd" rows="5" placeholder="支持多行；参数写作 {name}，条件块写作 {?flag}...{/flag}"></textarea>
+      </label>
+      <label class="wide">参数定义（JSON 数组，可留空）
+        <textarea id="pParams" rows="4" placeholder='[{"name":"svc","label":"服务名","default":"nginx","type":"text"}]'></textarea>
+      </label>
+      <label class="wide">标签（逗号分隔）<input id="pTags" placeholder="nginx, 重启" /></label>
+      <label class="wide checkbox-line">
+        <input type="checkbox" id="pDanger" /> 标记为危险指令（执行前二次确认）
+      </label>
+    </div>
+    <div id="presetMsg" class="form-msg"></div>
+    <div class="modal-actions">
+      <button id="presetDelete" class="ghost danger-text hidden">删除</button>
+      <span class="grow"></span>
+      <button id="presetCancel" class="ghost">取消</button>
+      <button id="presetSave" class="primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 账号菜单 -->
+<div id="modalUser" class="modal hidden">
+  <div class="modal-card">
+    <h2>账号</h2>
+    <div class="info-body">
+      <div class="kv"><span>当前账号</span><span id="muName">—</span></div>
+      <div class="kv"><span>角色</span><span id="muRole">—</span></div>
+      <div class="kv"><span>主机数</span><span id="muHosts">—</span></div>
+      <div class="kv"><span>自定义指令</span><span id="muPresets">—</span></div>
+    </div>
+    <h3 class="sub-h">修改密码</h3>
+    <div class="grid2">
+      <label class="wide">当前密码<input id="pwOld" type="password" autocomplete="current-password" /></label>
+      <label>新密码<input id="pwNew" type="password" autocomplete="new-password" placeholder="至少 6 位" /></label>
+      <label>确认新密码<input id="pwNew2" type="password" autocomplete="new-password" /></label>
+    </div>
+    <div id="pwMsg" class="form-msg"></div>
+    <div class="modal-actions">
+      <button id="btnLogout" class="ghost danger-text">退出登录</button>
+      <span class="grow"></span>
+      <button id="userCancel" class="ghost">关闭</button>
+      <button id="btnChangePw" class="primary">修改密码</button>
+    </div>
+  </div>
+</div>
+
+<!-- 登录 / 注册 -->
+<div id="auth" class="auth hidden">
+  <div class="auth-card">
+    <div class="auth-logo">◈ SSHPilot</div>
+    <p class="auth-sub">浏览器里的 SSH 控制台</p>
+    <div class="auth-tabs">
+      <button data-tab="login" class="active">登录</button>
+      <button data-tab="register">注册</button>
+    </div>
+    <form id="authForm" autocomplete="on">
+      <label>用户名
+        <input id="authUser" autocomplete="username" placeholder="3-24 位字母数字" />
+      </label>
+      <label>密码
+        <input id="authPass" type="password" autocomplete="current-password" placeholder="至少 6 位" />
+      </label>
+      <label id="authPass2Wrap" class="hidden">确认密码
+        <input id="authPass2" type="password" autocomplete="new-password" />
+      </label>
+      <div id="authMsg" class="form-msg"></div>
+      <button id="authSubmit" class="primary auth-submit" type="submit">登录</button>
+    </form>
+    <p class="auth-hint" id="authHint">初始账号 <b>admin / admin888</b>，登录后请在「账号」里改密码</p>
   </div>
 </div>
 

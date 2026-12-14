@@ -1045,3 +1045,128 @@ def search(q: str = "", group: str = "", os_name: str = "") -> list[dict]:
                 continue
         out.append(p)
     return out
+
+
+# ---------------------------------------------------------------- 用户自定义指令
+CUSTOM_GROUP = {"id": "mine", "name": "我的指令", "icon": "✎",
+                "desc": "本账号自定义的快捷指令，只对自己可见"}
+
+PARAM_TYPES = {"text", "int", "choice", "bool", "password"}
+_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+
+
+def validate_custom(data: dict) -> dict:
+    """校验并规范化用户提交的自定义指令。失败抛 ValueError（消息可直接展示）。"""
+    title = (data.get("title") or "").strip()
+    cmd = (data.get("cmd") or "").strip()
+    if not title:
+        raise ValueError("标题必填")
+    if len(title) > 60:
+        raise ValueError("标题最长 60 字")
+    if not cmd:
+        raise ValueError("命令内容必填")
+    if len(cmd) > 8000:
+        raise ValueError("命令过长（上限 8000 字符）")
+
+    os_name = (data.get("os") or "linux").strip()
+    if os_name not in ("linux", "windows", "any"):
+        raise ValueError("平台只能是 linux / windows / any")
+
+    params_in = data.get("params") or []
+    if not isinstance(params_in, list):
+        raise ValueError("参数必须是数组")
+    if len(params_in) > 20:
+        raise ValueError("参数最多 20 个")
+
+    params: list[dict] = []
+    seen = set()
+    for raw in params_in:
+        if not isinstance(raw, dict):
+            raise ValueError("参数格式不正确")
+        name = (raw.get("name") or "").strip()
+        if not _NAME_RE.match(name):
+            raise ValueError(f"参数名「{name}」不合法：需小写字母开头，只含小写字母/数字/下划线")
+        if name in seen:
+            raise ValueError(f"参数名「{name}」重复")
+        seen.add(name)
+        ptype = (raw.get("type") or "text").strip()
+        if ptype not in PARAM_TYPES:
+            raise ValueError(f"参数「{name}」类型不支持：{ptype}")
+        default = raw.get("default", "")
+        default = "" if default is None else str(default)
+        choices = raw.get("choices") or []
+        if not isinstance(choices, list):
+            choices = []
+        choices = [str(c) for c in choices if str(c).strip()][:40]
+        if ptype == "choice":
+            if not choices:
+                raise ValueError(f"参数「{name}」是下拉类型，需要至少一个候选值")
+            if default and default not in choices:
+                raise ValueError(f"参数「{name}」的默认值不在候选值里")
+        if ptype == "int" and default and not re.fullmatch(r"-?\d+", default):
+            raise ValueError(f"参数「{name}」是数字类型，默认值必须是整数")
+        params.append({
+            "name": name,
+            "label": (str(raw.get("label") or name).strip() or name)[:40],
+            "default": default[:500],
+            "help": str(raw.get("help") or "")[:200],
+            "type": ptype,
+            "choices": choices,
+            "placeholder": str(raw.get("placeholder") or default)[:120],
+            "secret": ptype == "password",
+        })
+
+    # 模板里引用了但没声明的参数，多半是写错了，提前拦住
+    body = re.sub(r"\{\{[\s\S]*?\}\}", "", cmd)
+    used = set(re.findall(r"\{\??([a-z][a-z0-9_]{0,31})\}", body))
+    declared = {p["name"] for p in params}
+    unknown = used - declared
+    # 允许 shell/awk/curl 里常见的花括号，不做强校验
+    IGNORE = {"print", "end", "http_code", "time_total", "time_namelookup",
+              "time_connect", "time_appconnect", "time_starttransfer"}
+    unknown -= IGNORE
+    if unknown:
+        raise ValueError("命令里用到但没声明的参数：" + "、".join(sorted(unknown)))
+
+    # 形如 {Svc} / {bad-name} 的花括号不会被替换，是典型笔误。
+    # 只挑「词形像参数名」的（纯字母数字下划线连字符），
+    # 这样不会误伤 JSON {"a":1}、awk '{print $1}'、${VAR}、%{http_code}。
+    wordy = re.findall(r"(?<![\$%{])\{([A-Za-z_][A-Za-z0-9_-]{0,31})\}", body)
+    malformed = [t for t in wordy
+                 if not re.fullmatch(r"[a-z][a-z0-9_]*", t) and t not in IGNORE]
+    if malformed:
+        raise ValueError(
+            "这些花括号不是合法参数名：" + "、".join(sorted(set(malformed)))
+            + "。参数名需小写字母开头，只含小写字母/数字/下划线")
+
+    tags = data.get("tags") or []
+    if isinstance(tags, str):
+        tags = [t.strip() for t in tags.replace("，", ",").split(",") if t.strip()]
+    if not isinstance(tags, list):
+        tags = []
+
+    return {
+        "title": title,
+        "desc": (data.get("desc") or "").strip()[:200],
+        "cmd": cmd,
+        "os": os_name,
+        "params": params,
+        "tags": [str(t)[:20] for t in tags][:10],
+        "danger": bool(data.get("danger")),
+        "group": (data.get("group") or "custom").strip()[:24] or "custom",
+        "note": (data.get("note") or "").strip()[:500],
+    }
+
+
+def merge_index(custom_items: list[dict]) -> dict:
+    """把内置指令与当前用户的自定义指令合并成一份分组快照。"""
+    groups = []
+    for g in GROUPS:
+        items = [p for p in PRESETS if p["group"] == g["id"]]
+        groups.append({**g, "count": len(items), "items": items})
+    custom_items = custom_items or []
+    groups.append({**CUSTOM_GROUP, "count": len(custom_items),
+                   "items": custom_items, "custom": True})
+    total = len(PRESETS) + len(custom_items)
+    return {"groups": groups, "total": total,
+            "builtin_total": len(PRESETS), "custom_total": len(custom_items)}

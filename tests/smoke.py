@@ -39,6 +39,34 @@ TOKEN = _token()
 AUTH = ("Basic " + base64.b64encode(f"sshpilot:{TOKEN}".encode()).decode()) if TOKEN else ""
 
 
+def http_login(base: str, token: str = "", user: str = "admin",
+               password: str = "admin888") -> str:
+    """登录一次，返回可放进请求头的 Cookie 串（含 Basic 交换出的 sp_auth）。"""
+    import hashlib
+    cookies = []
+    if token:
+        cookies.append("sp_auth=" + hashlib.sha256(
+            ("sshpilot-cookie:" + token).encode()).hexdigest()[:32])
+    body = json.dumps({"username": user, "password": password}).encode()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Basic " + base64.b64encode(
+            f"sshpilot:{token}".encode()).decode()
+    req = urllib.request.Request(base + "/api/login", data=body,
+                                 headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            sc = r.headers.get("Set-Cookie") or ""
+            if "sp_session=" in sc:
+                cookies.append(sc.split(";")[0])
+    except Exception:
+        pass
+    return "; ".join(cookies)
+
+
+SESSION_COOKIE = ""
+
+
 def check(name: str, cond: bool, detail: str = ""):
     global PASS, FAIL
     if cond:
@@ -56,6 +84,8 @@ def req(method: str, path: str, body=None, raw=False, auth=True):
     headers = {}
     if auth and AUTH:
         headers["Authorization"] = AUTH
+    if auth and SESSION_COOKIE:
+        headers["Cookie"] = SESSION_COOKIE
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -76,7 +106,7 @@ def req(method: str, path: str, body=None, raw=False, auth=True):
 
 # ------------------------------------------------------------ WebSocket 客户端
 class WS:
-    def __init__(self, url: str, timeout=30, auth: str = ""):
+    def __init__(self, url: str, timeout=30, auth: str = "", cookie: str = ""):
         from urllib.parse import urlparse
         u = urlparse(url)
         self.host = u.hostname
@@ -85,7 +115,11 @@ class WS:
         self.sock = socket.create_connection((self.host, self.port), timeout=timeout)
         self.buf = b""
         key = base64.b64encode(os.urandom(16)).decode()
-        extra = f"Authorization: {auth}\r\n" if auth else ""
+        extra = ""
+        if auth:
+            extra += f"Authorization: {auth}\r\n"
+        if cookie:
+            extra += f"Cookie: {cookie}\r\n"
         req = (f"GET {self.path} HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n"
                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n")
@@ -171,12 +205,15 @@ class WS:
 def main():
     print(f"目标: {BASE}   口令: {'已启用' if TOKEN else '未启用'}\n")
 
+    global SESSION_COOKIE
+    SESSION_COOKIE = http_login(BASE, TOKEN)
+
     # ---- 访问认证
     if TOKEN:
         st, d, _ = req("GET", "/api/state", auth=False)
         check("无凭据返回 401", st == 401 and d.get("code") == "unauthorized", str(st))
-        st, d, _ = req("GET", f"/api/state?token={TOKEN}", auth=False)
-        check("?token= 兜底可用", st == 200 and d.get("ok"), str(st))
+        st, d, _ = req("GET", f"/api/me?token={TOKEN}", auth=False)
+        check("?token= 通过 Basic 门", st == 200 and d.get("ok"), str(st))
         r = urllib.request.Request(BASE + "/api/state")
         try:
             urllib.request.urlopen(r, timeout=8)
@@ -191,9 +228,18 @@ def main():
     # ---- 基础
     st, d, _ = req("GET", "/api/state")
     check("GET /api/state", st == 200 and d.get("ok"))
-    check("指令库 112 条", d.get("presets", {}).get("total") == 112,
-          str(d.get("presets", {}).get("total")))
-    check("9 个分组", len(d.get("presets", {}).get("groups", [])) == 9)
+    check("内置指令 112 条", d.get("presets", {}).get("builtin_total") == 112,
+          str(d.get("presets", {}).get("builtin_total")))
+    check("总数为内置+自定义",
+          d.get("presets", {}).get("total")
+          == d.get("presets", {}).get("builtin_total")
+          + d.get("presets", {}).get("custom_total"),
+          str(d.get("presets")))
+    groups = d.get("presets", {}).get("groups", [])
+    check("9 个内置分组 + 我的指令",
+          len([g for g in groups if not g.get("custom")]) == 9
+          and any(g.get("id") == "mine" for g in groups),
+          str([g["id"] for g in groups]))
     check("paramiko 可用", d.get("engine", {}).get("paramiko") is True)
     check("凭据加密后端", d.get("engine", {}).get("crypto") in ("fernet", "hmac-sha256-keystream"))
     hosts = d.get("hosts", [])
@@ -223,7 +269,9 @@ def main():
 
     # ---- 指令渲染
     st, d, _ = req("GET", "/api/presets")
-    check("预设列表", st == 200 and d.get("total") == 112)
+    builtin = sum(1 for g in d.get("groups", []) if not g.get("custom")
+                  for _ in g.get("items", []))
+    check("预设列表", st == 200 and builtin == 112, f"builtin={builtin}")
     st, d, _ = req("GET", "/api/presets/sbx:install")
     check("预设详情", st == 200 and "install.sh" in d.get("preset", {}).get("cmd", ""))
     st, d, _ = req("POST", "/api/presets/render", {
@@ -321,7 +369,7 @@ def main():
     # 只要求「连上后能收到输出、能执行命令看到回显」。
     try:
         ws = WS(f"ws://127.0.0.1:{BASE.split(':')[-1]}/ws/term?host_id={demo['id']}&cols=100&rows=30",
-                auth=AUTH, timeout=30)
+                auth=AUTH, timeout=30, cookie=SESSION_COOKIE)
         check("WebSocket 握手 101", ws.status == 101, str(ws.status))
         ws.send({"t": "in", "d": "echo ws-term-ready-$((6*7))\r"})
         out = ws.read_until("ws-term-ready-42", max_frames=120)

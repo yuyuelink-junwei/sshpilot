@@ -22,11 +22,6 @@ import webbrowser
 ROOT = os.path.dirname(os.path.abspath(__file__))
 VENDOR = os.path.join(ROOT, "vendor")
 DATA = os.environ.get("SSHPILOT_DATA", os.path.join(ROOT, "data"))
-if os.path.isdir(VENDOR):
-    sys.path.insert(0, VENDOR)
-sys.path.insert(0, ROOT)
-
-TOKEN_FILE = os.path.join(DATA, "access_token.txt")
 
 # 重定向到文件时也按行刷新，否则日志要等缓冲区满才可见
 for _stream in (sys.stdout, sys.stderr):
@@ -34,6 +29,40 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(line_buffering=True, encoding="utf-8", errors="replace")
     except Exception:
         pass
+
+
+def _setup_import_paths() -> str:
+    """优先使用包内 vendor/（离线分发包），不可用时回退到系统已装依赖。
+
+    注意：必须无条件把 ROOT 加进 sys.path。
+    嵌入式 Python（python312._pth）是隔离模式，不会自动把脚本所在目录加进去，
+    少这一步 `import sshpilot` 就会直接失败。
+    """
+    source = "system"
+    if os.path.isdir(VENDOR):
+        sys.path.insert(0, VENDOR)
+        try:
+            import paramiko  # noqa: F401
+            source = "vendor"
+        except Exception as exc:
+            # 清掉可能已部分导入的模块，避免污染后续回退
+            for name in [m for m in list(sys.modules) if m.split(".")[0] in
+                         ("paramiko", "cryptography", "nacl", "bcrypt", "cffi",
+                          "_cffi_backend")]:
+                sys.modules.pop(name, None)
+            try:
+                sys.path.remove(VENDOR)
+            except ValueError:
+                pass
+            source = f"system（内置依赖与本机 Python 不匹配：{type(exc).__name__}）"
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    return source
+
+
+DEP_SOURCE = _setup_import_paths()
+
+TOKEN_FILE = os.path.join(DATA, "access_token.txt")
 
 
 def _load_or_make_token() -> str:
@@ -71,6 +100,12 @@ def main():
 
     from sshpilot.server import serve
 
+    if DEP_SOURCE != "vendor" and os.path.isdir(VENDOR):
+        # 内置依赖存在但加载失败：要么 Python 版本/平台不符，要么内置目录损坏
+        print(f"[依赖] {DEP_SOURCE}", flush=True)
+        print("[依赖] 内置 vendor/ 用不了。请执行："
+              "python -m pip install -r requirements.txt", flush=True)
+
     loopback = args.host in ("127.0.0.1", "localhost", "::1")
     token = ""
     if not args.no_auth:
@@ -80,8 +115,9 @@ def main():
             token = _load_or_make_token()
 
     if not args.no_browser:
+        suffix = f"/?token={token}" if token else "/"
         threading.Timer(1.4, lambda: webbrowser.open(
-            f"http://{web_host(args.host)}:{args.port}")).start()
+            f"http://{web_host(args.host)}:{args.port}{suffix}")).start()
 
     serve(args.host, args.port, token)
 

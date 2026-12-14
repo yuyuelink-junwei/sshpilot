@@ -1,13 +1,18 @@
 # -*- coding: utf-8 -*-
 """SSHPilot HTTP + WebSocket 服务（标准库 http.server，无 Web 框架依赖）。
 
+认证分两层：
+1. 部署层 HTTP Basic（可选，`--password` 开启）—— 挡在网络入口，防止整站被裸访问
+2. 应用层账号（必定开启）—— 每个账号只看得到自己的主机、指令、审计与设置
+
 启动:
     python run.py                                   # http://127.0.0.1:8790
-    python run.py --host 0.0.0.0 --password 口令     # 内网访问（强制 Basic 认证）
+    python run.py --host 0.0.0.0 --password 口令     # 内网访问（额外加一层 Basic）
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import json
 import mimetypes
@@ -21,8 +26,8 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import crypto, presets, sshpool, ws
-from .store import Store
+from . import crypto, metrics, presets, sshpool, ws
+from .store import DEFAULT_PASSWORD, DEFAULT_USER, Store
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(BASE_DIR)
@@ -33,6 +38,16 @@ DB_PATH = os.path.join(DATA_DIR, "sshpilot.db")
 MAX_JSON = 1 << 20
 MAX_UPLOAD = 128 * 1024 * 1024
 REALM = "SSHPilot"
+COOKIE_NAME = "sp_session"
+
+SETTING_DEFAULTS = {
+    "read_only": False,
+    "confirm_danger": True,
+    "theme": "dark",
+    "font_size": 13,
+    "tab_retry": True,
+    "monitor_interval": 3,
+}
 
 
 class ApiError(Exception):
@@ -46,7 +61,6 @@ class ApiError(Exception):
 def lan_addresses() -> list[str]:
     """列出本机可用于局域网访问的 IPv4 地址，默认出口地址排在最前。"""
     out: list[str] = []
-    # 1) 默认出口地址（UDP connect 不发包，只查路由表）
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -58,7 +72,6 @@ def lan_addresses() -> list[str]:
             s.close()
     except OSError:
         pass
-    # 2) 其余网卡（含虚拟机网卡），排除回环与 APIPA
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = info[4][0]
@@ -71,12 +84,11 @@ def lan_addresses() -> list[str]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "sshpilot/1.0"
+    server_version = "sshpilot/1.1"
     protocol_version = "HTTP/1.1"
     store: Store = None      # type: ignore[assignment]
     pool: sshpool.SessionPool = None   # type: ignore[assignment]
-    # 访问口令（未设置表示不做认证，仅建议在 127.0.0.1 下使用）
-    auth_token: str = ""
+    auth_token: str = ""      # 部署层 Basic 口令（空表示不启用）
 
     # ------------------------------------------------------------ 基础
     def log_message(self, fmt, *args):
@@ -91,8 +103,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, body: bytes, ctype: str, extra=None):
         extra = list(extra or [])
-        # 调用方显式给了 Cache-Control 就用它的，否则默认 no-store。
-        # 静态资源靠 ETag 重新验证，不能被 no-store 覆盖，否则每次都要全量重传。
         has_cache = any(k.lower() == "cache-control" for k, _ in extra)
         self.send_response(status)
         self.send_header("Content-Type", ctype)
@@ -104,8 +114,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         cookie = getattr(self, "_pending_cookie", "")
         if cookie:
-            self.send_header("Set-Cookie",
-                             f"sp_auth={cookie}; Path=/; HttpOnly; SameSite=Strict")
+            self.send_header("Set-Cookie", cookie)
             self._pending_cookie = ""
         self.end_headers()
         if self.command != "HEAD":
@@ -150,9 +159,11 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         self.query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        self._pending_cookie = ""
         try:
-            if not self.check_auth():
+            if not self.check_basic():
                 return
+            self.user = self.load_user()
             if path == "/ws/term":
                 return self.ws_term()
             if path.startswith("/api/"):
@@ -169,37 +180,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-    # ------------------------------------------------------------ 访问认证
-    def _cookie_ok(self) -> bool:
-        """Basic 认证通过后下发 HttpOnly Cookie。
-
-        WebSocket 握手时部分浏览器不会重复发送 Authorization 头，
-        但一定会带上同源 Cookie，所以这里补一条会话凭据。
-        """
-        if not self.auth_token:
-            return False
-        jar = {}
-        for part in (self.headers.get("Cookie") or "").split(";"):
-            if "=" in part:
-                k, v = part.split("=", 1)
-                jar[k.strip()] = v.strip()
-        given = jar.get("sp_auth", "")
-        return bool(given) and hmac.compare_digest(given, self._cookie_value())
-
-    def _cookie_value(self) -> str:
-        import hashlib
-        return hashlib.sha256(("sshpilot-cookie:" + self.auth_token).encode()).hexdigest()[:32]
-
-    def check_auth(self) -> bool:
-        """HTTP Basic 认证。未设置口令时直接放行（仅适合 127.0.0.1）。
-
-        通过后下发 sp_auth Cookie，供 WebSocket 握手复用。
-        WebSocket 也接受 `?token=` 作为兜底。
-        """
+    # ------------------------------------------------------------ 部署层 Basic
+    def _basic_ok(self) -> bool:
         token = self.auth_token
         if not token:
             return True
-
         given = ""
         raw = self.headers.get("Authorization") or ""
         if raw.lower().startswith("basic "):
@@ -209,23 +194,31 @@ class Handler(BaseHTTPRequestHandler):
                 decoded = ""
             if ":" in decoded:
                 given = decoded.split(":", 1)[1]
-
         if not given and self.query.get("token"):
             given = self.query["token"]
-
-        ok = bool(given) and hmac.compare_digest(given, token)
-        if ok:
-            self._pending_cookie = self._cookie_value()
+        if given and hmac.compare_digest(given, token):
+            self._pending_cookie = f"sp_auth={self._basic_cookie()}; Path=/; HttpOnly; SameSite=Strict"
             return True
-        if self._cookie_ok():
-            return True
+        return self._basic_cookie_ok()
 
+    def _basic_cookie(self) -> str:
+        return hashlib.sha256(("sshpilot-cookie:" + self.auth_token).encode()).hexdigest()[:32]
+
+    def _basic_cookie_ok(self) -> bool:
+        if not self.auth_token:
+            return False
+        jar = self._cookies()
+        given = jar.get("sp_auth", "")
+        return bool(given) and hmac.compare_digest(given, self._basic_cookie())
+
+    def check_basic(self) -> bool:
+        if self._basic_ok():
+            return True
         body = json.dumps({"ok": False, "error": "需要访问口令", "code": "unauthorized"},
                           ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(401)
-            self.send_header("WWW-Authenticate",
-                             f'Basic realm="{REALM}", charset="UTF-8"')
+            self.send_header("WWW-Authenticate", f'Basic realm="{REALM}", charset="UTF-8"')
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -234,6 +227,34 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
         return False
+
+    # ------------------------------------------------------------ 会话
+    def _cookies(self) -> dict:
+        jar = {}
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                jar[k.strip()] = v.strip()
+        return jar
+
+    def load_user(self):
+        token = self._cookies().get(COOKIE_NAME, "")
+        return self.store.session_user(token) if token else None
+
+    def require_user(self):
+        if self.user is None:
+            raise ApiError("请先登录", 401, "unauthorized")
+        return self.user
+
+    def _session_cookie(self, token: str) -> str:
+        return (f"{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; "
+                f"Max-Age={60 * 60 * 24 * 14}")
+
+    def _drop_cookie(self) -> str:
+        return f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+
+    def client_ip(self) -> str:
+        return (self.headers.get("X-Forwarded-For") or self.client_address[0] or "")[:64]
 
     # ------------------------------------------------------------ API 路由
     def handle_api(self, method: str, path: str):
@@ -247,33 +268,101 @@ class Handler(BaseHTTPRequestHandler):
                 return func(self, *m.groups())
         raise ApiError("接口不存在", 404, "not_found")
 
+    # ---- 账号
+    def api_register(self):
+        data = self.read_json()
+        username = (data.get("username") or "").strip()
+        password = data.get("password") or ""
+        try:
+            row = self.store.create_user(username, password)
+        except ValueError as e:
+            raise ApiError(str(e), 422, "invalid")
+        token = self.store.new_session(row["id"], self.client_ip(),
+                                       self.headers.get("User-Agent", ""))
+        self.json({"ok": True, "user": self.store.public_user(row)},
+                  201, [("Set-Cookie", self._session_cookie(token))])
+
+    def api_login(self):
+        data = self.read_json()
+        username = (data.get("username") or "").strip()
+        password = data.get("password") or ""
+        try:
+            row = self.store.authenticate(username, password)
+        except PermissionError as e:
+            raise ApiError(str(e), 403, "disabled")
+        if row is None:
+            time.sleep(0.12)          # 抹平时间差，避免用户名枚举
+            raise ApiError("用户名或密码错误", 401, "unauthorized")
+        self.store.touch_login(row["id"])
+        token = self.store.new_session(row["id"], self.client_ip(),
+                                       self.headers.get("User-Agent", ""))
+        self.json({"ok": True, "user": self.store.public_user(row)},
+                  200, [("Set-Cookie", self._session_cookie(token))])
+
+    def api_logout(self):
+        jar = self._cookies()
+        if jar.get(COOKIE_NAME):
+            self.store.drop_session(jar[COOKIE_NAME])
+        self.json({"ok": True}, 200, [("Set-Cookie", self._drop_cookie())])
+
+    def api_me(self):
+        self.json({"ok": True, "user": self.store.public_user(self.user),
+                   "settings": self._settings(),
+                   "engine": self._engine()})
+
+    def api_password(self):
+        user = self.require_user()
+        data = self.read_json()
+        try:
+            self.store.set_password(user["id"], data.get("old") or "",
+                                    data.get("new") or "")
+        except PermissionError as e:
+            raise ApiError(str(e), 403, "forbidden")
+        except ValueError as e:
+            raise ApiError(str(e), 422, "invalid")
+        # 改密会踢掉所有会话，这里重发一个新会话
+        token = self.store.new_session(user["id"], self.client_ip(),
+                                       self.headers.get("User-Agent", ""))
+        self.json({"ok": True, "message": "密码已更新，其他设备需重新登录"},
+                  200, [("Set-Cookie", self._session_cookie(token))])
+
+    # ---- 工具
+    def _settings(self) -> dict:
+        if self.user is None:
+            return dict(SETTING_DEFAULTS)
+        out = {}
+        for k, v in SETTING_DEFAULTS.items():
+            out[k] = self.store.kv_get(self.user["id"], k, v)
+        return out
+
+    def _engine(self) -> dict:
+        return {
+            "paramiko": sshpool.PARAMIKO_OK,
+            "paramiko_version": getattr(getattr(sshpool, "paramiko", None), "__version__", ""),
+            "crypto": crypto.backend_name(DATA_DIR),
+            "builtin_presets": len(presets.PRESETS),
+        }
+
     # ---- 状态
     def api_state(self):
-        hosts = self.store.list_hosts()
-        idx = presets.index()
-        settings = {
-            "read_only": self.store.kv_get("read_only", False),
-            "confirm_danger": self.store.kv_get("confirm_danger", True),
-            "theme": self.store.kv_get("theme", "dark"),
-            "font_size": self.store.kv_get("font_size", 13),
-            "tab_retry": self.store.kv_get("tab_retry", True),
-        }
+        user = self.require_user()
+        uid = user["id"]
+        custom = self.store.list_custom_presets(uid)
+        idx = presets.merge_index(custom)
         self.json({
             "ok": True,
-            "hosts": hosts,
-            "sessions": self.pool.describe(),
+            "user": self.store.public_user(user),
+            "hosts": self.store.list_hosts(uid),
+            "sessions": self.pool.describe(uid),
             "presets": idx,
-            "settings": settings,
-            "engine": {
-                "paramiko": sshpool.PARAMIKO_OK,
-                "paramiko_version": getattr(getattr(sshpool, "paramiko", None), "__version__", ""),
-                "crypto": crypto.backend_name(DATA_DIR),
-            },
-            "audit": self.store.list_audit(30),
+            "settings": self._settings(),
+            "engine": self._engine(),
+            "audit": self.store.list_audit(uid, 30),
         })
 
     # ---- 主机
     def api_host_save(self):
+        user = self.require_user()
         data = self.read_json()
         hid = data.get("id")
         secret = data.get("secret")
@@ -289,60 +378,100 @@ class Handler(BaseHTTPRequestHandler):
             payload["secret_enc"] = ""
             payload["passphrase_enc"] = ""
         try:
-            new_id = self.store.upsert_host(payload, int(hid) if hid else None)
+            new_id = self.store.upsert_host(user["id"], payload,
+                                            int(hid) if hid else None)
         except ValueError as e:
             raise ApiError(str(e), 422, "invalid")
         except KeyError as e:
             raise ApiError(str(e), 404, "not_found")
-        self.store.add_audit(new_id, payload.get("host", ""), "host-save",
-                             payload.get("name", ""), ok=True)
-        self.json({"ok": True, "host": self.store.get_host(new_id)}, 200 if hid else 201)
+        self.store.add_audit(user["id"], new_id, payload.get("host", ""),
+                             "host-save", payload.get("name", ""))
+        self.json({"ok": True, "host": self.store.get_host(user["id"], new_id)},
+                  200 if hid else 201)
 
     def api_host_delete(self, hid: str):
-        host = self.store.get_host(int(hid))
+        user = self.require_user()
+        host = self.store.get_host(user["id"], int(hid))
         if host is None:
             raise ApiError("主机不存在", 404, "not_found")
-        self.store.delete_host(int(hid))
-        self.store.add_audit(int(hid), host["host"], "host-delete", host["name"])
+        self.store.delete_host(user["id"], int(hid))
+        self.store.add_audit(user["id"], int(hid), host["host"], "host-delete", host["name"])
         self.json({"ok": True})
 
     def api_host_test(self, hid: str):
-        host = self.store.get_host(int(hid))
+        user = self.require_user()
+        host = self.store.get_host(user["id"], int(hid))
         if host is None:
             raise ApiError("主机不存在", 404, "not_found")
-        secret = self.store.get_host_secret(host["id"])
+        secret = self.store.get_host_secret(user["id"], host["id"])
         t0 = time.time()
         try:
             info = sshpool.probe(host, secret)
         except sshpool.SessionError as e:
-            self.store.add_audit(host["id"], host["host"], "test", str(e), ok=False)
+            self.store.add_audit(user["id"], host["id"], host["host"], "test", str(e), ok=False)
             raise ApiError(str(e), 502, "ssh_error")
-        self.store.add_audit(host["id"], host["host"], "test",
+        self.store.add_audit(user["id"], host["id"], host["host"], "test",
                              f"{info['banner']} {round(time.time() - t0, 2)}s")
         self.json({"ok": True, "banner": info["banner"],
                    "elapsed": round(time.time() - t0, 2)})
 
     # ---- 快捷指令
+    def _resolve_preset(self, pid: str):
+        """支持内置 id（group:name）与自定义 id（u{uid}:{n}）。"""
+        p = presets.get(pid)
+        if p is not None:
+            return p
+        m = re.fullmatch(r"u(\d+):(\d+)", pid or "")
+        if m:
+            uid = int(m.group(1))
+            if self.user is None or uid != self.user["id"]:
+                raise ApiError("指令不存在", 404, "not_found")
+            row = self.store.get_custom_preset(uid, int(m.group(2)))
+            if row is None:
+                raise ApiError("指令不存在", 404, "not_found")
+            return row
+        return None
+
     def api_presets(self):
-        q = self.query.get("q", "")
-        group = self.query.get("group", "")
-        os_name = self.query.get("os", "")
-        items = presets.search(q, group, os_name)
-        self.json({"ok": True, "total": len(items), "groups": presets.GROUPS,
-                   "items": [{"id": p["id"], "group": p["group"], "title": p["title"],
-                              "desc": p["desc"], "os": p["os"], "tags": p["tags"],
-                              "danger": p["danger"]} for p in items]})
+        user = self.require_user()
+        idx = presets.merge_index(self.store.list_custom_presets(user["id"]))
+        q = (self.query.get("q") or "").strip().lower()
+        group = self.query.get("group") or ""
+        os_name = self.query.get("os") or ""
+        items = []
+        for g in idx["groups"]:
+            if group and g["id"] != group:
+                continue
+            for it in g["items"]:
+                if os_name and it["os"] not in (os_name, "any"):
+                    continue
+                if q:
+                    hay = " ".join([it["title"], it["desc"], it["cmd"],
+                                    " ".join(it.get("tags") or [])]).lower()
+                    if q not in hay:
+                        continue
+                items.append({"id": it.get("preset_id") or it["id"],
+                              "group": it["group"], "title": it["title"],
+                              "desc": it["desc"], "os": it["os"],
+                              "tags": it.get("tags") or [],
+                              "danger": it["danger"],
+                              "custom": bool(it.get("custom"))})
+        self.json({"ok": True, "total": len(items), "groups": idx["groups"],
+                   "items": items})
 
     def api_preset(self, pid: str):
-        p = presets.get(pid)
+        self.require_user()
+        p = self._resolve_preset(pid)
         if p is None:
             raise ApiError("指令不存在", 404, "not_found")
-        self.json({"ok": True, "preset": p, "defaults": presets.defaults(p),
-                   "preview": presets.render(p, presets.defaults(p))[0]})
+        defaults = presets.defaults(p)
+        self.json({"ok": True, "preset": p, "defaults": defaults,
+                   "preview": presets.render(p, defaults)[0]})
 
     def api_render(self):
+        self.require_user()
         data = self.read_json()
-        p = presets.get(data.get("id") or "")
+        p = self._resolve_preset(data.get("id") or "")
         if p is None:
             raise ApiError("指令不存在", 404, "not_found")
         values = data.get("values") or {}
@@ -351,32 +480,77 @@ class Handler(BaseHTTPRequestHandler):
         text, missing = presets.render(p, values)
         self.json({"ok": True, "command": text, "missing": missing})
 
+    def api_custom_save(self):
+        user = self.require_user()
+        data = self.read_json()
+        pid = data.get("id")
+        try:
+            norm = presets.validate_custom(data)
+        except ValueError as e:
+            raise ApiError(str(e), 422, "invalid")
+        if not pid and self.store.count_custom_presets(user["id"]) >= 200:
+            raise ApiError("自定义指令已达上限（200 条）", 422, "limit")
+        try:
+            new_id = self.store.save_custom_preset(
+                user["id"], norm, int(pid) if pid else None)
+        except KeyError as e:
+            raise ApiError(str(e), 404, "not_found")
+        self.store.add_audit(user["id"], None, "", "preset-save", norm["title"])
+        self.json({"ok": True, "preset": self.store.get_custom_preset(user["id"], new_id)},
+                  200 if pid else 201)
+
+    def api_custom_delete(self, pid: str):
+        user = self.require_user()
+        row = self.store.get_custom_preset(user["id"], int(pid))
+        if row is None:
+            raise ApiError("指令不存在", 404, "not_found")
+        self.store.delete_custom_preset(user["id"], int(pid))
+        self.store.add_audit(user["id"], None, "", "preset-delete", row["title"])
+        self.json({"ok": True})
+
     def api_exec(self):
+        user = self.require_user()
         data = self.read_json()
         host = self._need_host(data.get("host_id"))
         command = data.get("command") or ""
-        timeout = int(data.get("timeout") or sshpool.RUN_TIMEOUT)
-        timeout = max(5, min(600, timeout))
+        timeout = max(5, min(600, int(data.get("timeout") or sshpool.RUN_TIMEOUT)))
         try:
-            result = self.pool.run(host, command, timeout=timeout,
+            result = self.pool.run(user["id"], host, command, timeout=timeout,
                                    allow_write=not self._read_only())
         except PermissionError as e:
             raise ApiError(str(e), 403, "read_only")
         except ValueError as e:
             raise ApiError(str(e), 400, "invalid_value")
         except sshpool.SessionError as e:
-            self.store.add_audit(host["id"], host["host"], "exec", str(e), ok=False)
+            self.store.add_audit(user["id"], host["id"], host["host"], "exec", str(e), ok=False)
             raise ApiError(str(e), 502, "ssh_error")
         result["ok"] = True
         result["command"] = command
         self.json(result)
 
+    # ---- 资源监控
+    def api_metrics(self):
+        user = self.require_user()
+        host = self._need_host(self.query.get("host_id"))
+        try:
+            data = metrics.collect(self.pool, user["id"], host)
+        except sshpool.SessionError as e:
+            raise ApiError(str(e), 502, "ssh_error")
+        if not data.get("ok"):
+            self.json({"ok": False, "error": data.get("error") or "采集失败",
+                       "unsupported": bool(data.get("unsupported"))})
+            return
+        data["host"] = {"id": host["id"], "name": host["name"],
+                        "target": f"{host['username']}@{host['host']}"}
+        self.json(data)
+
     # ---- 文件
     def api_files(self):
+        user = self.require_user()
         host = self._need_host(self.query.get("host_id"))
         path = self.query.get("path") or "."
         try:
-            data = self.pool.listdir(host, path)
+            data = self.pool.listdir(user["id"], host, path)
         except sshpool.SessionError as e:
             self.json({"ok": True, "path": path, "parent": ".",
                        "items": [], "sftp_ok": False, "error": str(e)})
@@ -385,20 +559,21 @@ class Handler(BaseHTTPRequestHandler):
         self.json(data)
 
     def api_file_download(self):
+        user = self.require_user()
         host = self._need_host(self.query.get("host_id"))
         path = self.query.get("path") or ""
         if not path:
             raise ApiError("path 必填", 422, "invalid")
         try:
-            data = self.pool.read_file(host, path)
+            data = self.pool.read_file(user["id"], host, path)
         except sshpool.SessionError as e:
             raise ApiError(str(e), 502, "ssh_error")
         name = os.path.basename(path) or "download.bin"
-        disposition = f'attachment; filename="{_safe_filename(name)}"'
         self._send(200, data, "application/octet-stream",
-                   [("Content-Disposition", disposition)])
+                   [("Content-Disposition", f'attachment; filename="{_safe_filename(name)}"')])
 
     def api_file_upload(self):
+        user = self.require_user()
         self._guard_write("upload")
         data = self.read_json(limit=MAX_UPLOAD + 65536)
         host = self._need_host(data.get("host_id"))
@@ -413,12 +588,13 @@ class Handler(BaseHTTPRequestHandler):
         if len(raw) > MAX_UPLOAD:
             raise ApiError("单文件上限 128 MiB", 413, "too_large")
         try:
-            size = self.pool.write_file(host, path, raw)
+            size = self.pool.write_file(user["id"], host, path, raw)
         except sshpool.SessionError as e:
             raise ApiError(str(e), 502, "ssh_error")
         self.json({"ok": True, "bytes": size, "path": path})
 
     def api_file_mutate(self):
+        user = self.require_user()
         self._guard_write("mutate")
         data = self.read_json()
         host = self._need_host(data.get("host_id"))
@@ -430,51 +606,60 @@ class Handler(BaseHTTPRequestHandler):
         if not path:
             raise ApiError("path 必填", 422, "invalid")
         try:
-            self.pool.mutate(host, action, path, target)
+            self.pool.mutate(user["id"], host, action, path, target)
         except sshpool.SessionError as e:
             raise ApiError(str(e), 502, "ssh_error")
         self.json({"ok": True})
 
     # ---- 审计 / 设置
     def api_audit(self):
+        user = self.require_user()
         limit = min(500, int(self.query.get("limit") or 100))
-        self.json({"ok": True, "items": self.store.list_audit(limit)})
+        self.json({"ok": True, "items": self.store.list_audit(user["id"], limit)})
 
     def api_audit_clear(self):
-        self.store.clear_audit()
+        user = self.require_user()
+        self.store.clear_audit(user["id"])
         self.json({"ok": True})
 
     def api_settings(self):
+        user = self.require_user()
         data = self.read_json()
-        allowed = {"read_only", "confirm_danger", "theme", "font_size", "tab_retry"}
         saved = {}
-        for key in allowed:
+        for key in SETTING_DEFAULTS:
             if key in data:
-                self.store.kv_set(key, data[key])
+                self.store.kv_set(user["id"], key, data[key])
                 saved[key] = data[key]
-        self.json({"ok": True, "settings": saved})
+        self.json({"ok": True, "settings": self._settings()})
 
     # ---- 会话管理
     def api_sessions(self):
-        self.json({"ok": True, "sessions": self.pool.describe()})
+        user = self.require_user()
+        self.json({"ok": True, "sessions": self.pool.describe(user["id"])})
 
     def api_session_close(self, sid: str):
+        user = self.require_user()
+        if not self.pool.owned_by(sid, user["id"]):
+            raise ApiError("会话不存在", 404, "not_found")
         self.pool.close(sid, "由界面关闭")
         self.json({"ok": True})
 
     # ------------------------------------------------------------ 工具
     def _need_host(self, hid) -> dict:
+        user = self.require_user()
         try:
             hid = int(hid or 0)
         except (TypeError, ValueError):
             raise ApiError("host_id 无效", 422, "invalid")
-        host = self.store.get_host(hid)
+        host = self.store.get_host(user["id"], hid)
         if host is None:
             raise ApiError("主机不存在", 404, "not_found")
         return host
 
     def _read_only(self) -> bool:
-        return bool(self.store.kv_get("read_only", False))
+        if self.user is None:
+            return True
+        return bool(self.store.kv_get(self.user["id"], "read_only", False))
 
     def _guard_write(self, action: str):
         if self._read_only():
@@ -486,12 +671,13 @@ class Handler(BaseHTTPRequestHandler):
         upgrade = (self.headers.get("Upgrade") or "").lower()
         if upgrade != "websocket" or not key:
             raise ApiError("需要 WebSocket 握手", 400, "bad_handshake")
+        user = self.require_user()
         host = self._need_host(self.query.get("host_id"))
         cols = int(self.query.get("cols") or 120)
         rows = int(self.query.get("rows") or 32)
 
         try:
-            sess = self.pool.open(host, cols, rows)
+            sess = self.pool.open(user["id"], host, cols, rows)
         except sshpool.SessionError as e:
             raise ApiError(str(e), 502, "ssh_error")
 
@@ -507,7 +693,6 @@ class Handler(BaseHTTPRequestHandler):
         stop = threading.Event()
 
         def pump_output():
-            """SSH -> 浏览器。recv 超时（0.2s）是正常空闲，继续等。"""
             try:
                 while not stop.is_set() and sess.alive():
                     try:
@@ -535,7 +720,6 @@ class Handler(BaseHTTPRequestHandler):
         reader_thread.start()
 
         reader = ws.Reader(self.rfile, sock, write_lock)
-        buffer = ""
         try:
             for opcode, payload in reader.messages():
                 if opcode != ws.OP_TEXT:
@@ -577,8 +761,6 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.isfile(full):
                 raise ApiError("前端资源缺失", 404, "not_found")
 
-        # 用 mtime+size 生成 ETag：改过前端文件浏览器必然拿到新版，
-        # 没改过则走 304，省流量也避免手机上用到旧 JS/CSS。
         st = os.stat(full)
         etag = f'"{int(st.st_mtime)}-{st.st_size}"'
         if (self.headers.get("If-None-Match") or "").strip() == etag:
@@ -603,11 +785,19 @@ def _safe_filename(name: str) -> str:
 
 
 ROUTES = {
+    "POST /api/register": Handler.api_register,
+    "POST /api/login": Handler.api_login,
+    "POST /api/logout": Handler.api_logout,
+    "GET /api/me": Handler.api_me,
+    "POST /api/password": Handler.api_password,
+
     "GET /api/state": Handler.api_state,
     "POST /api/hosts": Handler.api_host_save,
-    "POST /api/presets/render": Handler.api_render,
     "GET /api/presets": Handler.api_presets,
+    "POST /api/presets/render": Handler.api_render,
+    "POST /api/presets/custom": Handler.api_custom_save,
     "POST /api/exec": Handler.api_exec,
+    "GET /api/metrics": Handler.api_metrics,
     "GET /api/files": Handler.api_files,
     "GET /api/files/download": Handler.api_file_download,
     "POST /api/files/upload": Handler.api_file_upload,
@@ -621,7 +811,8 @@ ROUTES = {
 REGEX_ROUTES = [
     (re.compile(r"^POST /api/hosts/(\d+)/test$"), Handler.api_host_test),
     (re.compile(r"^DELETE /api/hosts/(\d+)$"), Handler.api_host_delete),
-    (re.compile(r"^GET /api/presets/([a-z]+:[a-z0-9-]+)$"), Handler.api_preset),
+    (re.compile(r"^DELETE /api/presets/custom/(\d+)$"), Handler.api_custom_delete),
+    (re.compile(r"^GET /api/presets/([a-z]+:[a-z0-9-]+|u\d+:\d+)$"), Handler.api_preset),
     (re.compile(r"^POST /api/sessions/([0-9a-f]{32})/close$"), Handler.api_session_close),
 ]
 
@@ -629,10 +820,11 @@ REGEX_ROUTES = [
 def build_server(host: str = "127.0.0.1", port: int = 8790,
                  token: str = "") -> ThreadingHTTPServer:
     store = Store(DB_PATH)
-    store.seed()
+    seed = store.seed()
     Handler.store = store
     Handler.pool = sshpool.SessionPool(store)
     Handler.auth_token = token or ""
+    Handler._seed = seed  # type: ignore[attr-defined]
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
     return httpd
@@ -642,24 +834,29 @@ def serve(host: str = "127.0.0.1", port: int = 8790, token: str = ""):
     httpd = build_server(host, port, token)
     total = len(presets.PRESETS)
     loopback = host in ("127.0.0.1", "localhost", "::1")
+    suffix = f"/?token={token}" if token else "/"
+    seed = getattr(Handler, "_seed", {}) or {}
+
     print(f"SSHPilot 已启动，监听 {host}:{port}")
     if loopback:
-        print(f"  本机访问: http://127.0.0.1:{port}")
+        print(f"  本机访问: http://127.0.0.1:{port}{suffix}")
     else:
         for ip in lan_addresses():
-            print(f"  局域网  : http://{ip}:{port}")
-        print(f"  本机访问: http://127.0.0.1:{port}")
-    print(f"  快捷指令: {len(presets.GROUPS)} 组 / {total} 条")
+            print(f"  局域网  : http://{ip}:{port}{suffix}")
+        print(f"  本机访问: http://127.0.0.1:{port}{suffix}")
+    print(f"  快捷指令: {len(presets.GROUPS)} 组 / {total} 条（可自行新增）")
     print(f"  数据库  : {DB_PATH}")
     print(f"  凭据加密: {crypto.backend_name(DATA_DIR)}"
           f"{'' if sshpool.PARAMIKO_OK else '   [警告] 缺少 paramiko，SSH 功能不可用'}")
     if token:
-        print("  访问认证: 已开启（HTTP Basic，用户名任意，密码为设置的口令）")
+        print(f"  访问口令: {token}    （HTTP Basic，用户名随意填，密码填这个）")
     elif loopback:
-        print("  访问认证: 未开启（仅本机可访问）")
+        print("  访问口令: 未开启（仅本机可访问）")
     else:
         print("  [警告] 监听了非回环地址但未设置访问口令 —— 同一网络内任何人都能")
-        print("         使用已保存的 SSH 凭据。请加 --password 或在设置里限制访问。")
+        print("         看到登录页。请加 --password 再加一层。")
+    if seed.get("created"):
+        print(f"  初始账号: {DEFAULT_USER} / {DEFAULT_PASSWORD}   ← 请登录后立即改密码")
     if not loopback:
         print("  提示: 内网设备打不开时，用管理员 PowerShell 放行端口：")
         print(f"        .\\open-firewall.ps1 -Port {port}")

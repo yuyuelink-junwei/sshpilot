@@ -139,8 +139,9 @@ def _load_key_file(path: str, passphrase):
 class Session:
     """一条交互式会话：SSHClient + channel(PTY)。"""
 
-    def __init__(self, sid: str, host: dict, client, chan):
+    def __init__(self, sid: str, uid: int, host: dict, client, chan):
         self.id = sid
+        self.uid = uid
         self.host = host
         self.client = client
         self.chan = chan
@@ -183,8 +184,8 @@ class SessionPool:
         self.lock = threading.RLock()
 
     # ------------------------------------------------------ 交互式
-    def open(self, host: dict, cols=120, rows=32) -> Session:
-        secret = self.store.get_host_secret(host["id"])
+    def open(self, uid: int, host: dict, cols=120, rows=32) -> Session:
+        secret = self.store.get_host_secret(uid, host["id"])
         client = build_client(host, secret)
         try:
             chan = client.invoke_shell(
@@ -198,11 +199,12 @@ class SessionPool:
             client.close()
             raise SessionError(f"打开交互式 Shell 失败：{exc}") from exc
         sid = uuid.uuid4().hex
-        sess = Session(sid, host, client, chan)
+        sess = Session(sid, uid, host, client, chan)
         with self.lock:
             self.sessions[sid] = sess
         self.store.touch_host(host["id"])
-        self.store.add_audit(host["id"], f"{host['username']}@{host['host']}:{host['port']}",
+        self.store.add_audit(uid, host["id"],
+                             f"{host['username']}@{host['host']}:{host['port']}",
                              "connect", f"会话 {sid[:8]}")
         return sess
 
@@ -215,29 +217,38 @@ class SessionPool:
             sess = self.sessions.pop(sid, None)
         if sess:
             sess.close()
-            self.store.add_audit(sess.host["id"], sess.host["host"], "disconnect", reason)
+            self.store.add_audit(sess.uid, sess.host["id"], sess.host["host"],
+                                 "disconnect", reason)
 
     def close_all(self):
         for sid in list(self.sessions):
             self.close(sid, "服务停止")
 
-    def describe(self) -> list[dict]:
+    def describe(self, uid: int | None = None) -> list[dict]:
+        """列出活动会话。传 uid 时只返回该账号自己的会话。"""
         with self.lock:
             out = []
             for s in self.sessions.values():
+                if uid is not None and getattr(s, "uid", None) != uid:
+                    continue
                 out.append({"id": s.id, "host": s.host["name"],
                             "target": f"{s.host['username']}@{s.host['host']}",
                             "created": int(s.created), "alive": s.alive()})
             return out
 
+    def owned_by(self, sid: str, uid: int) -> bool:
+        with self.lock:
+            s = self.sessions.get(sid)
+            return bool(s) and getattr(s, "uid", None) == uid
+
     # ------------------------------------------------------ 一次性执行
-    def run(self, host: dict, command: str, timeout: int = RUN_TIMEOUT,
+    def run(self, uid: int, host: dict, command: str, timeout: int = RUN_TIMEOUT,
             allow_write: bool = True) -> dict:
         if not (command or "").strip():
             raise ValueError("命令为空")
         if not allow_write:
             raise PermissionError("当前为只读模式，已拦截命令执行")
-        secret = self.store.get_host_secret(host["id"])
+        secret = self.store.get_host_secret(uid, host["id"])
         client = build_client(host, secret)
         started = time.time()
         try:
@@ -266,14 +277,14 @@ class SessionPool:
 
         elapsed = round(time.time() - started, 2)
         self.store.touch_host(host["id"])
-        self.store.add_audit(host["id"], f"{host['username']}@{host['host']}",
+        self.store.add_audit(uid, host["id"], f"{host['username']}@{host['host']}",
                              "exec", f"[{code}] {command[:400]}", ok=code == 0)
         return {"stdout": out, "stderr": err, "code": code,
                 "elapsed": elapsed, "truncated": truncated}
 
     # ------------------------------------------------------ SFTP
-    def _sftp(self, host: dict):
-        secret = self.store.get_host_secret(host["id"])
+    def _sftp(self, uid: int, host: dict):
+        secret = self.store.get_host_secret(uid, host["id"])
         client = build_client(host, secret)
         try:
             sftp = client.open_sftp()
@@ -283,8 +294,8 @@ class SessionPool:
         self.store.touch_host(host["id"])
         return client, sftp
 
-    def listdir(self, host: dict, path: str = ".") -> dict:
-        client, sftp = self._sftp(host)
+    def listdir(self, uid: int, host: dict, path: str = ".") -> dict:
+        client, sftp = self._sftp(uid, host)
         try:
             path = path or "."
             try:
@@ -307,7 +318,7 @@ class SessionPool:
                     "mode": statmod.filemode(a.st_mode or 0),
                 })
             items.sort(key=lambda x: (not x["dir"], x["name"].lower()))
-            self.store.add_audit(host["id"], host["host"], "list", path)
+            self.store.add_audit(uid, host["id"], host["host"], "list", path)
             return {"path": path, "parent": parent, "items": items,
                     "sftp_ok": True, "error": ""}
         finally:
@@ -317,13 +328,14 @@ class SessionPool:
                 pass
             client.close()
 
-    def read_file(self, host: dict, path: str, limit: int = 2 * 1024 * 1024) -> bytes:
-        client, sftp = self._sftp(host)
+    def read_file(self, uid: int, host: dict, path: str,
+                  limit: int = 2 * 1024 * 1024) -> bytes:
+        client, sftp = self._sftp(uid, host)
         try:
             with sftp.open(path, "rb") as fh:
                 fh.prefetch()
                 data = fh.read(limit)
-            self.store.add_audit(host["id"], host["host"], "download", path)
+            self.store.add_audit(uid, host["id"], host["host"], "download", path)
             return data
         except IOError as exc:
             raise SessionError(f"读取 {path} 失败：{exc}") from exc
@@ -334,12 +346,13 @@ class SessionPool:
                 pass
             client.close()
 
-    def write_file(self, host: dict, path: str, data: bytes):
-        client, sftp = self._sftp(host)
+    def write_file(self, uid: int, host: dict, path: str, data: bytes):
+        client, sftp = self._sftp(uid, host)
         try:
             with sftp.open(path, "wb") as fh:
                 fh.write(data)
-            self.store.add_audit(host["id"], host["host"], "upload", f"{path} ({len(data)} B)")
+            self.store.add_audit(uid, host["id"], host["host"], "upload",
+                                 f"{path} ({len(data)} B)")
             return len(data)
         except IOError as exc:
             raise SessionError(f"写入 {path} 失败：{exc}") from exc
@@ -350,8 +363,8 @@ class SessionPool:
                 pass
             client.close()
 
-    def mutate(self, host: dict, action: str, path: str, target: str = ""):
-        client, sftp = self._sftp(host)
+    def mutate(self, uid: int, host: dict, action: str, path: str, target: str = ""):
+        client, sftp = self._sftp(uid, host)
         try:
             if action == "mkdir":
                 sftp.mkdir(path)
@@ -363,7 +376,7 @@ class SessionPool:
                 sftp.rename(path, target)
             else:
                 raise SessionError(f"未知操作 {action}")
-            self.store.add_audit(host["id"], host["host"], action,
+            self.store.add_audit(uid, host["id"], host["host"], action,
                                  f"{path}{(' -> ' + target) if target else ''}")
             return True
         except IOError as exc:

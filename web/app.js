@@ -13,7 +13,14 @@ async function api(path, opts = {}) {
     ...opts,
   });
   let data = null;
-  try { data = await res.json(); } catch (e) { data = { ok: false, error: "响应不是 JSON" }; }
+  try { data = await res.json(); } catch (e) {
+    data = { ok: false, error: `HTTP ${res.status}` };
+  }
+  // 未登录 / 会话过期：任何接口都会 401，统一弹回登录页
+  if (res.status === 401 && data && data.code === "unauthorized") {
+    showAuth("登录已过期，请重新登录");
+    throw new Error(data.error || "请先登录");
+  }
   if (!res.ok || data.ok === false) {
     throw new Error(data.error || `HTTP ${res.status}`);
   }
@@ -1073,6 +1080,7 @@ function isMobileLayout() {
 }
 
 const state = {
+  user: null,
   hosts: [],
   presets: { groups: [], total: 0 },
   settings: {},
@@ -1084,10 +1092,12 @@ const state = {
   files: { hostId: null, path: ".", items: [], parent: "." },
   activePreset: null,
   presetValues: {},
+  authMode: "login",   // login | register
+  monitor: { timer: null, data: null, busy: false },
 };
 
 /* ============================================================
-   3. 启动
+   3. 启动与账号
    ============================================================ */
 window.__errors = [];
 window.addEventListener("error", (e) => {
@@ -1099,25 +1109,173 @@ window.addEventListener("unhandledrejection", (e) => {
 
 async function boot() {
   try {
-    const s = await api("/api/state");
-    state.hosts = s.hosts;
-    state.presets = s.presets;
-    state.settings = s.settings || {};
-    state.engine = s.engine || {};
-    state.sessions = s.sessions || [];
-    $("#engineHint").textContent =
-      `${state.engine.paramiko ? "paramiko " + (state.engine.paramiko_version || "") : "缺少 paramiko"
-      } · ${state.engine.crypto || ""}`;
-    renderHosts();
-    renderGroups();
-    renderPresets();
-    renderSessions();
-    applySettings();
-    if (state.hosts.length) selectHost(state.hosts[0].id, true);
-    applyDeepLink();
+    const me = await api("/api/me");
+    if (!me.user || !me.user.logged_in) {
+      showAuth();
+      return;
+    }
+    state.user = me.user;
+    await loadState();
   } catch (e) {
-    toast(e.message, true);
-    $("#engineHint").textContent = "加载失败";
+    // /api/me 本身 401 时 api() 已切到登录页，这里只处理网络错误
+    if (!/登录/.test(e.message)) toast(e.message, true);
+    showAuth(e.message);
+  }
+}
+
+/** 登录后的完整状态加载。 */
+async function loadState() {
+  const s = await api("/api/state");
+  state.user = s.user || state.user;
+  state.hosts = s.hosts;
+  state.presets = s.presets;
+  state.settings = s.settings || {};
+  state.engine = s.engine || {};
+  state.sessions = s.sessions || [];
+  $("#engineHint").textContent =
+    `${state.engine.paramiko ? "paramiko " + (state.engine.paramiko_version || "") : "缺少 paramiko"
+    } · ${state.engine.crypto || ""}`;
+  renderUser();
+  renderHosts();
+  renderGroups();
+  renderPresets();
+  renderSessions();
+  applySettings();
+  if (state.hosts.length) selectHost(state.hosts[0].id, true);
+  applyDeepLink();
+  $("#auth").classList.add("hidden");
+}
+
+/* ---------------- 登录 / 注册 ---------------- */
+function showAuth(msg = "") {
+  const box = $("#auth");
+  if (!box) return;
+  box.classList.remove("hidden");
+  setAuthMsg(msg, msg ? "err" : "");
+  // 会话失效时清掉本地视图，避免旧数据残留
+  state.user = null;
+  state.hosts = [];
+  state.tabs.forEach((t) => {
+    try { if (t.ws) t.ws.close(); } catch (e) { /* ignore */ }
+  });
+  state.tabs.clear();
+  state.activeTabId = null;
+  stopMonitor();
+  renderTabs();
+  renderHosts();
+  renderSessions();
+  renderUser();
+  setTimeout(() => { const el = $("#authUser"); if (el) el.focus(); }, 60);
+}
+
+function setAuthMsg(msg, cls = "") {
+  const el = $("#authMsg");
+  if (!el) return;
+  el.textContent = msg || "";
+  el.className = "form-msg" + (cls ? " " + cls : "");
+}
+
+function setAuthMode(mode) {
+  state.authMode = mode;
+  $$(".auth-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === mode));
+  $("#authPass2Wrap").classList.toggle("hidden", mode !== "register");
+  $("#authSubmit").textContent = mode === "register" ? "注册并登录" : "登录";
+  $("#authPass").setAttribute("autocomplete", mode === "register" ? "new-password" : "current-password");
+  $("#authHint").innerHTML = mode === "register"
+    ? "用户名 3-24 位字母数字；密码至少 6 位"
+    : '初始账号 <b>admin / admin888</b>，登录后请在「账号」里改密码';
+  setAuthMsg("");
+}
+
+async function submitAuth(e) {
+  if (e) e.preventDefault();
+  const username = ($("#authUser").value || "").trim();
+  const password = $("#authPass").value || "";
+  const isReg = state.authMode === "register";
+  if (!username) { setAuthMsg("请输入用户名", "err"); return; }
+  if (!password) { setAuthMsg("请输入密码", "err"); return; }
+  if (isReg) {
+    const p2 = $("#authPass2").value || "";
+    if (password !== p2) { setAuthMsg("两次输入的密码不一致", "err"); return; }
+    if (password.length < 6) { setAuthMsg("密码至少 6 位", "err"); return; }
+  }
+  const btn = $("#authSubmit");
+  btn.disabled = true;
+  btn.textContent = isReg ? "注册中…" : "登录中…";
+  try {
+    const r = await api(isReg ? "/api/register" : "/api/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+    state.user = r.user;
+    $("#authPass").value = "";
+    if ($("#authPass2")) $("#authPass2").value = "";
+    await loadState();
+    toast(isReg ? `注册成功，欢迎 ${r.user.username}` : `欢迎回来，${r.user.username}`);
+  } catch (err) {
+    setAuthMsg(err.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = state.authMode === "register" ? "注册并登录" : "登录";
+  }
+}
+
+async function doLogout() {
+  try { await api("/api/logout", { method: "POST", body: "{}" }); } catch (e) { /* ignore */ }
+  $("#modalUser").classList.add("hidden");
+  showAuth("已退出登录");
+}
+
+function renderUser() {
+  const u = state.user;
+  const name = $("#userName");
+  const role = $("#userRole");
+  const avatar = $("#userAvatar");
+  if (!name) return;
+  if (!u) {
+    name.textContent = "未登录";
+    role.textContent = "—";
+    avatar.textContent = "?";
+    return;
+  }
+  name.textContent = u.username;
+  role.textContent = u.role === "admin" ? "管理员" : "普通账号";
+  avatar.textContent = (u.username || "?").slice(0, 1);
+}
+
+function openUserMenu() {
+  const u = state.user;
+  if (!u) return;
+  $("#muName").textContent = u.username;
+  $("#muRole").textContent = u.role === "admin" ? "管理员" : "普通账号";
+  $("#muHosts").textContent = state.hosts.length;
+  $("#muPresets").textContent = (state.presets.custom_total ?? 0);
+  $("#pwOld").value = "";
+  $("#pwNew").value = "";
+  $("#pwNew2").value = "";
+  $("#pwMsg").textContent = "";
+  $("#pwMsg").className = "form-msg";
+  $("#modalUser").classList.remove("hidden");
+}
+
+async function changePassword() {
+  const oldPw = $("#pwOld").value || "";
+  const newPw = $("#pwNew").value || "";
+  const newPw2 = $("#pwNew2").value || "";
+  const msg = $("#pwMsg");
+  const say = (t, cls) => { msg.textContent = t; msg.className = "form-msg " + cls; };
+  if (!oldPw) return say("请输入当前密码", "err");
+  if (newPw.length < 6) return say("新密码至少 6 位", "err");
+  if (newPw !== newPw2) return say("两次输入的新密码不一致", "err");
+  try {
+    const r = await api("/api/password", {
+      method: "POST",
+      body: JSON.stringify({ old: oldPw, new: newPw }),
+    });
+    say(r.message || "已修改", "ok");
+    $("#pwOld").value = ""; $("#pwNew").value = ""; $("#pwNew2").value = "";
+  } catch (e) {
+    say(e.message, "err");
   }
 }
 
@@ -1202,6 +1360,7 @@ function renderHosts() {
 }
 
 function selectHost(id, silent = false) {
+  const changed = state.activeHostId !== id;
   state.activeHostId = id;
   $$("#hostList li").forEach((li) => li.classList.toggle("active", Number(li.dataset.id) === id));
   const h = state.hosts.find((x) => x.id === id);
@@ -1211,6 +1370,10 @@ function selectHost(id, silent = false) {
       state.files = { hostId: id, path: ".", items: [], parent: "." };
       refreshFiles();
     }
+  }
+  // 切换主机时，如果正停在监控页就重新采集，否则会显示上一台的数据
+  if (changed && $("#panelMonitor") && !$("#panelMonitor").classList.contains("hidden")) {
+    startMonitor();
   }
   if (!silent) renderDetail();
 }
@@ -1520,7 +1683,8 @@ function currentPresets() {
     for (const it of grp.items) {
       if (os && it.os !== os && it.os !== "any") continue;
       if (q) {
-        const hay = `${it.title} ${it.desc} ${it.cmd} ${it.tags.join(" ")}`.toLowerCase();
+        const tags = it.tags || [];
+        const hay = `${it.title} ${it.desc} ${it.cmd} ${tags.join(" ")}`.toLowerCase();
         if (!hay.includes(q)) continue;
       }
       flat.push({ ...it, groupName: grp.name, groupIcon: grp.icon });
@@ -1529,21 +1693,39 @@ function currentPresets() {
   return flat;
 }
 
+/** 指令的唯一键：内置用 id，自定义用 preset_id（u{uid}:{n}） */
+function presetKey(it) {
+  return it.preset_id || it.id;
+}
+
 function renderPresets() {
   const box = $("#presetList");
   const items = currentPresets();
   box.innerHTML = "";
   if (!items.length) {
-    box.innerHTML = `<div class="empty">没有匹配的指令</div>`;
+    box.innerHTML = `<div class="empty">没有匹配的指令<br>
+      <small>点右上「＋ 指令」可以自己加一条</small></div>`;
     return;
   }
   for (const it of items) {
     const el = document.createElement("div");
+    const active = state.activePreset && presetKey(state.activePreset) === presetKey(it);
     el.className = "preset-card" + (it.danger ? " danger" : "") +
-      (state.activePreset && state.activePreset.id === it.id ? " active" : "");
-    el.title = it.desc || it.title;
-    el.innerHTML = `<span class="g">${it.groupIcon}</span>${esc(it.title)}`;
-    el.addEventListener("click", () => pickPreset(it.id));
+      (it.custom ? " custom" : "") + (active ? " active" : "");
+    el.title = (it.desc || it.title) + (it.custom ? "（自定义）" : "");
+    el.innerHTML = `<span class="g">${it.groupIcon}</span>${esc(it.title)}` +
+      (it.custom ? `<span class="mine">我的</span>` : "");
+    el.addEventListener("click", (e) => {
+      if (e.target.classList && e.target.classList.contains("mine")) {
+        e.stopPropagation();
+        openPresetEditorById(presetKey(it));
+        return;
+      }
+      pickPreset(presetKey(it));
+    });
+    el.addEventListener("dblclick", () => {
+      if (it.custom) openPresetEditorById(presetKey(it));
+    });
     box.appendChild(el);
   }
 }
@@ -1551,7 +1733,7 @@ function renderPresets() {
 function pickPreset(id) {
   let found = null;
   for (const g of state.presets.groups) {
-    const it = g.items.find((x) => x.id === id);
+    const it = g.items.find((x) => presetKey(x) === id || x.id === id);
     if (it) { found = { ...it, groupName: g.name, groupIcon: g.icon }; break; }
   }
   if (!found) return;
@@ -1564,12 +1746,18 @@ function pickPreset(id) {
   renderDetail();
 }
 
-/** 切换右侧面板页签：run（执行） / files（文件） */
+/** 切换右侧面板页签：run（执行） / files（文件） / monitor（监控） */
 function selectPanelTab(name) {
   $$(".panel-tabs button").forEach((x) => x.classList.toggle("active", x.dataset.panel === name));
   $("#panelRun").classList.toggle("hidden", name !== "run");
   $("#panelFiles").classList.toggle("hidden", name !== "files");
+  $("#panelMonitor").classList.toggle("hidden", name !== "monitor");
   if (name === "files") refreshFiles();
+  if (name === "monitor") {
+    startMonitor();
+  } else {
+    stopMonitor();
+  }
 }
 
 function renderDetail() {
@@ -1612,6 +1800,7 @@ function renderDetail() {
     <div class="actions">
       <button id="btnRunPreset" class="primary">在主机执行</button>
       <button id="btnSendPreset" class="ghost">写入终端</button>
+      ${p.custom ? `<button id="btnEditPreset" class="ghost">编辑</button>` : ""}
     </div>
     <div class="hint" id="runHint">${host ? `目标：${esc(host.name)} (${esc(host.username)}@${esc(host.host)})` : "先在左侧选择主机"}</div>
     <pre id="runResult" style="display:none"></pre>
@@ -1628,6 +1817,10 @@ function renderDetail() {
   updatePreview(p);
   $("#btnRunPreset").addEventListener("click", () => runPreset(p, false));
   $("#btnSendPreset").addEventListener("click", () => runPreset(p, true));
+  const btnEditPreset = $("#btnEditPreset");
+  if (btnEditPreset) {
+    btnEditPreset.addEventListener("click", () => openPresetEditorById(presetKey(p)));
+  }
 }
 
 function renderLocal(preset, values) {
@@ -1919,6 +2112,37 @@ function bindUI() {
   $("#btnAudit").addEventListener("click", showAudit);
   $("#btnSettings").addEventListener("click", showSettings);
 
+  /* ---- 账号 ---- */
+  $$(".auth-tabs button").forEach((b) => {
+    b.addEventListener("click", () => setAuthMode(b.dataset.tab));
+  });
+  const authForm = $("#authForm");
+  if (authForm) authForm.addEventListener("submit", submitAuth);
+
+  const btnUserMenu = $("#btnUserMenu");
+  if (btnUserMenu) btnUserMenu.addEventListener("click", openUserMenu);
+  $("#userChip").addEventListener("click", (e) => {
+    if (e.target.id !== "btnUserMenu") openUserMenu();
+  });
+  $("#userCancel").addEventListener("click", () => $("#modalUser").classList.add("hidden"));
+  $("#btnLogout").addEventListener("click", doLogout);
+  $("#btnChangePw").addEventListener("click", changePassword);
+
+  /* ---- 自定义指令 ---- */
+  $("#btnNewPreset").addEventListener("click", () => {
+    if (!state.user) { showAuth(); return; }
+    openPresetEditor();
+  });
+  $("#presetCancel").addEventListener("click", () => $("#modalPreset").classList.add("hidden"));
+  $("#presetSave").addEventListener("click", savePreset);
+  $("#presetDelete").addEventListener("click", deletePreset);
+
+  /* ---- 监控 ---- */
+  $("#btnMonRefresh").addEventListener("click", fetchMetrics);
+  $("#monAuto").addEventListener("change", () => {
+    if ($("#monAuto").checked) fetchMetrics();
+  });
+
   $("#hAuth").addEventListener("change", syncAuthFields);
   $("#hostCancel").addEventListener("click", () => $("#modalHost").classList.add("hidden"));
   $("#hostSave").addEventListener("click", saveHost);
@@ -1929,7 +2153,7 @@ function bindUI() {
   $("#presetOs").addEventListener("change", renderPresets);
 
   $$(".panel-tabs button").forEach((b) => {
-    b.addEventListener("click", () => selectPanelTab(b.dataset.panel === "files" ? "files" : "run"));
+    b.addEventListener("click", () => selectPanelTab(b.dataset.panel || "run"));
   });
 
   $("#btnUp").addEventListener("click", () => {
@@ -2091,10 +2315,285 @@ function bindUI() {
   });
 }
 
+/* ============================================================
+   10. 自定义指令（我的指令）
+   ============================================================ */
+let editingPresetId = null;
+
+function openPresetEditor() {
+  editingPresetId = null;
+  $("#presetModalTitle").textContent = "新增指令";
+  $("#pTitle").value = "";
+  $("#pDesc").value = "";
+  $("#pOs").value = "linux";
+  $("#pGroup").value = "custom";
+  $("#pCmd").value = "";
+  $("#pParams").value = "";
+  $("#pTags").value = "";
+  $("#pDanger").checked = false;
+  $("#presetDelete").classList.add("hidden");
+  setPresetMsg("");
+  $("#modalPreset").classList.remove("hidden");
+  setTimeout(() => $("#pTitle").focus(), 60);
+}
+
+function openPresetEditorById(pid) {
+  let found = null;
+  for (const g of state.presets.groups) {
+    const it = g.items.find((x) => presetKey(x) === pid);
+    if (it) { found = it; break; }
+  }
+  if (!found || !found.custom) return;
+  editingPresetId = found.id;
+  $("#presetModalTitle").textContent = "编辑指令";
+  $("#pTitle").value = found.title || "";
+  $("#pDesc").value = found.desc || "";
+  $("#pOs").value = found.os || "linux";
+  $("#pGroup").value = found.group === "mine" ? "custom" : (found.group || "custom");
+  $("#pCmd").value = found.cmd || "";
+  $("#pParams").value = (found.params && found.params.length)
+    ? JSON.stringify(found.params, null, 2) : "";
+  $("#pTags").value = (found.tags || []).join(", ");
+  $("#pDanger").checked = !!found.danger;
+  $("#presetDelete").classList.remove("hidden");
+  setPresetMsg("");
+  $("#modalPreset").classList.remove("hidden");
+}
+
+function setPresetMsg(msg, cls = "") {
+  const el = $("#presetMsg");
+  el.textContent = msg || "";
+  el.className = "form-msg" + (cls ? " " + cls : "");
+}
+
+async function savePreset() {
+  let params = [];
+  const rawParams = $("#pParams").value.trim();
+  if (rawParams) {
+    try {
+      params = JSON.parse(rawParams);
+    } catch (e) {
+      setPresetMsg("参数定义不是合法 JSON", "err");
+      return;
+    }
+    if (!Array.isArray(params)) {
+      setPresetMsg("参数定义必须是 JSON 数组，例如 [{...}]", "err");
+      return;
+    }
+  }
+  const payload = {
+    title: $("#pTitle").value.trim(),
+    desc: $("#pDesc").value.trim(),
+    os: $("#pOs").value,
+    group: $("#pGroup").value.trim() || "custom",
+    cmd: $("#pCmd").value,
+    params,
+    tags: $("#pTags").value,
+    danger: $("#pDanger").checked,
+  };
+  if (editingPresetId) payload.id = editingPresetId;
+  const btn = $("#presetSave");
+  btn.disabled = true;
+  try {
+    await api("/api/presets/custom", { method: "POST", body: JSON.stringify(payload) });
+    $("#modalPreset").classList.add("hidden");
+    toast(editingPresetId ? "已更新指令" : "已新增指令");
+    const s = await api("/api/state");
+    state.presets = s.presets;
+    renderGroups();
+    renderPresets();
+    if (state.user) renderUser();
+  } catch (e) {
+    setPresetMsg(e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function deletePreset() {
+  if (!editingPresetId) return;
+  if (!confirm("删除这条自定义指令？")) return;
+  try {
+    await api(`/api/presets/custom/${editingPresetId}`, { method: "DELETE" });
+    $("#modalPreset").classList.add("hidden");
+    if (state.activePreset && state.activePreset.custom) {
+      state.activePreset = null;
+      renderDetail();
+    }
+    toast("已删除");
+    const s = await api("/api/state");
+    state.presets = s.presets;
+    renderGroups();
+    renderPresets();
+  } catch (e) {
+    setPresetMsg(e.message, "err");
+  }
+}
+
+/* ============================================================
+   11. 资源监控（CPU / 内存 / 网络 / 磁盘）
+   ============================================================ */
+function monitorHostId() {
+  return state.activeHostId || null;
+}
+
+function startMonitor() {
+  stopMonitor();
+  const hid = monitorHostId();
+  if (!hid) {
+    $("#monTarget").textContent = "先在左侧选择主机";
+    $("#monBody").innerHTML = `<div class="empty">选择主机后查看 CPU / 内存 / 网络 / 磁盘</div>`;
+    return;
+  }
+  const host = state.hosts.find((h) => h.id === hid);
+  $("#monTarget").textContent = host
+    ? `${host.name} · ${host.username}@${host.host}`
+    : "未知主机";
+  fetchMetrics();
+  const sec = Math.max(2, Math.min(30, Number(state.settings.monitor_interval || 3)));
+  state.monitor.timer = setInterval(() => {
+    if ($("#monAuto").checked) fetchMetrics();
+  }, sec * 1000);
+}
+
+function stopMonitor() {
+  if (state.monitor.timer) {
+    clearInterval(state.monitor.timer);
+    state.monitor.timer = null;
+  }
+}
+
+async function fetchMetrics() {
+  const hid = monitorHostId();
+  if (!hid || state.monitor.busy) return;
+  state.monitor.busy = true;
+  try {
+    const d = await api(`/api/metrics?host_id=${hid}`);
+    if (!d.ok) {
+      $("#monBody").innerHTML =
+        `<div class="empty">${esc(d.error || "采集失败")}</div>`;
+      return;
+    }
+    state.monitor.data = d;
+    renderMetrics(d);
+  } catch (e) {
+    $("#monBody").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  } finally {
+    state.monitor.busy = false;
+  }
+}
+
+function fmtBytes(n) {
+  if (!n && n !== 0) return "—";
+  const u = ["B", "K", "M", "G", "T"];
+  let i = 0;
+  let v = Number(n);
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (v >= 100 ? v.toFixed(0) : v.toFixed(i ? 1 : 0)) + u[i];
+}
+
+function fmtRate(bps) {
+  return fmtBytes(bps) + "/s";
+}
+
+function fmtUptime(sec) {
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d) return `${d}天 ${h}小时`;
+  if (h) return `${h}小时 ${m}分`;
+  return `${m}分`;
+}
+
+function barCls(pct) {
+  if (pct >= 90) return "bar crit";
+  if (pct >= 70) return "bar warn";
+  return "bar";
+}
+
+function renderMetrics(d) {
+  const cpu = d.cpu || {};
+  const mem = d.mem || {};
+  const swap = d.swap || {};
+  const net = d.net || {};
+  const load = d.load || [0, 0, 0];
+  const pct = cpu.pct;
+  const cpuTxt = pct === null || pct === undefined ? "采样中" : `${pct}%`;
+  const loadPct = Math.min(100, (load[0] / (cpu.cores || 1)) * 100);
+
+  const disks = (d.disks || []).map((k) => `
+    <div>
+      <div class="mon-kv">
+        <span class="mp">${esc(k.mount)}</span>
+        <b>${fmtBytes(k.used)} / ${fmtBytes(k.total)}（${k.pct}%）</b>
+      </div>
+      <div class="${barCls(k.pct)}"><i style="width:${Math.min(100, k.pct)}%"></i></div>
+    </div>`).join("") || `<div class="mon-kv"><span>无可用分区数据</span></div>`;
+
+  const top = (d.top || []).map((t) => `
+    <div class="row2"><span>${t.cpu.toFixed(1)}%</span><span>${esc(t.name)}</span></div>`
+  ).join("") || `<div class="mon-kv"><span>—</span></div>`;
+
+  const detail = cpu.detail ? `
+    <div class="mon-kv" style="margin-top:4px">
+      <span>user ${cpu.detail.user}% · sys ${cpu.detail.system}% · iowait ${cpu.detail.iowait}%</span>
+    </div>` : "";
+
+  $("#monBody").innerHTML = `
+    <div class="mon-card">
+      <h4>CPU <b>${cpuTxt}</b><span class="grow"></span>
+        <span>${cpu.cores || 1} 核</span></h4>
+      <div class="${barCls(pct || 0)}"><i style="width:${Math.min(100, pct || 0)}%"></i></div>
+      ${detail}
+      <div class="mon-kv" style="margin-top:6px">
+        <span>负载 1/5/15 分钟</span>
+        <b>${load[0].toFixed(2)} / ${load[1].toFixed(2)} / ${load[2].toFixed(2)}</b>
+      </div>
+      <div class="${barCls(loadPct)}"><i style="width:${loadPct}%"></i></div>
+    </div>
+
+    <div class="mon-card">
+      <h4>内存 <b>${mem.pct || 0}%</b><span class="grow"></span>
+        <span>${fmtBytes(mem.used)} / ${fmtBytes(mem.total)}</span></h4>
+      <div class="${barCls(mem.pct || 0)}"><i style="width:${Math.min(100, mem.pct || 0)}%"></i></div>
+      ${swap.total ? `
+        <div class="mon-kv" style="margin-top:8px">
+          <span>Swap</span><b>${fmtBytes(swap.total - swap.free)} / ${fmtBytes(swap.total)}</b>
+        </div>
+        <div class="${barCls(swap.pct || 0)}"><i style="width:${Math.min(100, swap.pct || 0)}%"></i></div>` : ""}
+    </div>
+
+    <div class="mon-card">
+      <h4>网络<span class="grow"></span>
+        <span>${(net.ifaces || []).join(" ") || "—"}</span></h4>
+      <div class="mon-net">
+        <div class="dir"><small>下行</small><b>${fmtRate(net.rx_bps || 0)}</b></div>
+        <div class="dir"><small>上行</small><b>${fmtRate(net.tx_bps || 0)}</b></div>
+      </div>
+    </div>
+
+    <div class="mon-card">
+      <h4>磁盘<span class="grow"></span></h4>
+      <div class="mon-disk">${disks}</div>
+    </div>
+
+    <div class="mon-card">
+      <h4>占用最高的进程<span class="grow"></span></h4>
+      <div class="mon-top">${top}</div>
+    </div>
+
+    <div class="mon-card">
+      <div class="mon-kv"><span>主机名</span><b>${esc(d.hostname || "—")}</b></div>
+      <div class="mon-kv"><span>运行时长</span><b>${fmtUptime(d.uptime || 0)}</b></div>
+      <div class="mon-updated">更新于 ${new Date((d.at || 0) * 1000).toLocaleTimeString()}</div>
+    </div>`;
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   bindUI();
   boot();
   setInterval(async () => {
+    if (!state.user) return;
     try {
       const r = await api("/api/sessions");
       state.sessions = r.sessions;

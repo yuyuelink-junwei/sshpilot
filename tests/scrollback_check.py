@@ -24,7 +24,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ui_probe import CDP, find_browser, free_port, read_token  # noqa: E402
+from ui_probe import CDP, find_browser, free_port, read_token, ensure_login# noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -60,6 +60,7 @@ def main():
         cdp = CDP(port)
         cdp.call("Page.enable")
         cdp.call("Runtime.enable")
+        ensure_login(cdp, args.port)
         cdp.call("Page.navigate",
                  {"url": f"http://127.0.0.1:{args.port}/?host=1&token={tok}"})
         time.sleep(3)
