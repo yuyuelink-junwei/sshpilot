@@ -1171,6 +1171,7 @@ async function loadState() {
   renderSessions();
   applySettings();
   updateGuestBar();
+  applyAuthPolicy();
   if (state.hosts.length) selectHost(state.hosts[0].id, true);
   applyDeepLink();
   $("#auth").classList.add("hidden");
@@ -1241,6 +1242,7 @@ function showAuth(msg = "") {
   // 游客模式关闭时不显示「不登录」按钮
   const gb = $("#btnGuest");
   if (gb) gb.classList.toggle("hidden", !state.guestEnabled);
+  applyAuthPolicy();
   setTimeout(() => { const el = $("#authUser"); if (el) el.focus(); }, 60);
 }
 
@@ -1339,6 +1341,7 @@ function openUserMenu() {
   $("#muGuestBlock").classList.toggle("hidden", !isGuest);
   $("#muPwBlock").classList.toggle("hidden", isGuest);
   $("#btnChangePw").classList.toggle("hidden", isGuest);
+  $("#btnAdmin").classList.toggle("hidden", !isAdmin());
   $("#btnLogout").textContent = isGuest ? "退出游客模式" : "退出登录";
 
   $("#pwOld").value = "";
@@ -1884,7 +1887,8 @@ function renderDetail() {
         `</select></label>`;
     }
     const t = f.type === "password" ? "password" : (f.type === "int" ? "number" : "text");
-    return `<label>${esc(f.label)}${f.help ? ` <small>${esc(f.help)}</small>` : ""}
+    const req = f.required ? `<em class="req-mark">*</em>` : "";
+    return `<label>${esc(f.label)}${req}${f.help ? ` <small>${esc(f.help)}</small>` : ""}
       <input type="${t}" data-param="${f.name}" value="${esc(val)}"
         placeholder="${esc(f.placeholder || "")}" /></label>`;
   }).join("") : `<div class="hint">该指令没有参数，可直接执行。</div>`;
@@ -2228,6 +2232,18 @@ function bindUI() {
   $("#userCancel").addEventListener("click", () => $("#modalUser").classList.add("hidden"));
   $("#btnLogout").addEventListener("click", doLogout);
   $("#btnChangePw").addEventListener("click", changePassword);
+
+  /* ---- 管理后台 ---- */
+  $("#btnAdmin").addEventListener("click", openAdmin);
+  $("#adminClose").addEventListener("click", () => $("#modalAdmin").classList.add("hidden"));
+  $("#adminRefresh").addEventListener("click", adminLoad);
+  $$(".admin-tabs button").forEach((b) => {
+    b.addEventListener("click", () => adminSelectTab(b.dataset.atab));
+  });
+  $("#adminUserSearch").addEventListener("input", renderAdminUsers);
+  $("#adminShowGuests").addEventListener("change", renderAdminUsers);
+  $("#setAllowRegister").addEventListener("change", adminSaveSettings);
+  $("#setAllowGuest").addEventListener("change", adminSaveSettings);
 
   /* ---- 游客模式 ---- */
   const btnGuest = $("#btnGuest");
@@ -2711,6 +2727,202 @@ function renderMetrics(d) {
       <div class="mon-kv"><span>运行时长</span><b>${fmtUptime(d.uptime || 0)}</b></div>
       <div class="mon-updated">更新于 ${new Date((d.at || 0) * 1000).toLocaleTimeString()}</div>
     </div>`;
+}
+
+/* ============================================================
+   12. 管理后台（仅管理员）
+   ============================================================ */
+const adminState = { users: [], overview: null, settings: {}, tab: "overview" };
+
+function isAdmin() {
+  return !!(state.user && state.user.role === "admin");
+}
+
+function openAdmin() {
+  if (!isAdmin()) { toast("需要管理员权限", true); return; }
+  $("#modalUser").classList.add("hidden");
+  $("#modalAdmin").classList.remove("hidden");
+  adminSelectTab(adminState.tab || "overview");
+  adminLoad();
+}
+
+function adminSelectTab(name) {
+  adminState.tab = name;
+  $$(".admin-tabs button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.atab === name));
+  $("#adminOverview").classList.toggle("hidden", name !== "overview");
+  $("#adminUsers").classList.toggle("hidden", name !== "users");
+  $("#adminSettings").classList.toggle("hidden", name !== "settings");
+}
+
+async function adminLoad() {
+  try {
+    const [ov, us] = await Promise.all([
+      api("/api/admin/overview"),
+      api("/api/admin/users"),
+    ]);
+    adminState.overview = ov.overview;
+    adminState.users = us.users || [];
+    renderAdminStats();
+    renderAdminUsers();
+    const s = (ov.overview && ov.overview.settings) || {};
+    adminState.settings = s;
+    $("#setAllowRegister").checked = !!s.allow_register;
+    const g = $("#setAllowGuest");
+    g.checked = !!s.allow_guest;
+    g.disabled = !!s.guest_cli_disabled;
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function renderAdminStats() {
+  const o = adminState.overview || {};
+  const cards = [
+    ["账号总数", o.users, "含游客"],
+    ["注册用户", o.members, "不含游客"],
+    ["游客", o.guests, "临时身份"],
+    ["已停用", o.disabled, "无法登录"],
+    ["主机", o.hosts, "全部账号合计"],
+    ["自定义指令", o.presets, ""],
+    ["审计记录", o.audits, ""],
+    ["在线会话", o.sessions, "14 天内有效"],
+  ];
+  $("#adminStats").innerHTML = cards.map(([label, val, hint]) => `
+    <div class="stat-card">
+      <span class="stat-label">${esc(label)}</span>
+      <b class="stat-value">${val == null ? "—" : val}</b>
+      <span class="stat-hint">${esc(hint || "")}</span>
+    </div>`).join("");
+}
+
+function fmtTs(ts) {
+  if (!ts) return "—";
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function renderAdminUsers() {
+  const q = ($("#adminUserSearch").value || "").trim().toLowerCase();
+  const showGuests = $("#adminShowGuests").checked;
+  const rows = adminState.users.filter((u) => {
+    if (!showGuests && u.role === "guest") return false;
+    if (q && !u.username.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const body = $("#adminUserRows");
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="7" class="empty">没有匹配的账号</td></tr>`;
+    return;
+  }
+  body.innerHTML = rows.map((u) => {
+    const roleText = u.role === "admin" ? "管理员" : (u.role === "guest" ? "游客" : "普通");
+    const roleCls = u.role === "admin" ? "r-admin" : (u.role === "guest" ? "r-guest" : "r-user");
+    const statusText = u.status === "active" ? "正常" : "已停用";
+    const statusCls = u.status === "active" ? "s-on" : "s-off";
+    const acts = [];
+    if (u.can_disable) {
+      acts.push(u.status === "active"
+        ? `<button data-act="disable" data-id="${u.id}" class="mini">停用</button>`
+        : `<button data-act="enable" data-id="${u.id}" class="mini">启用</button>`);
+    }
+    if (u.can_reset) {
+      acts.push(`<button data-act="reset" data-id="${u.id}" class="mini">重置密码</button>`);
+    }
+    if (u.can_delete) {
+      acts.push(`<button data-act="delete" data-id="${u.id}" class="mini danger-text">删除</button>`);
+    }
+    const selfTag = u.is_self ? `<span class="self-tag">当前</span>` : "";
+    return `<tr class="${u.status === "active" ? "" : "row-off"}">
+      <td class="u-name">${esc(u.username)}${selfTag}</td>
+      <td><span class="role-badge ${roleCls}">${roleText}</span></td>
+      <td><span class="status-badge ${statusCls}">${statusText}</span></td>
+      <td class="num">${u.hosts}</td>
+      <td class="num">${u.presets}</td>
+      <td class="num">${fmtTs(u.last_login_at)}</td>
+      <td class="u-acts">${acts.join("") || "<span class='muted'>—</span>"}</td>
+    </tr>`;
+  }).join("");
+
+  body.querySelectorAll("[data-act]").forEach((el) => {
+    el.addEventListener("click", () => adminUserAction(el.dataset.act, Number(el.dataset.id)));
+  });
+}
+
+function adminMsg(text, cls = "") {
+  const el = $("#adminUserMsg");
+  el.textContent = text || "";
+  el.className = "form-msg" + (cls ? " " + cls : "");
+}
+
+async function adminUserAction(act, uid) {
+  const user = adminState.users.find((u) => u.id === uid);
+  const name = user ? user.username : `#${uid}`;
+  try {
+    if (act === "disable" || act === "enable") {
+      const status = act === "disable" ? "disabled" : "active";
+      if (act === "disable" && !confirm(`停用「${name}」？该账号会立即被踢下线且无法登录。`)) return;
+      await api(`/api/admin/users/${uid}`, {
+        method: "POST", body: JSON.stringify({ action: "status", status }),
+      });
+      adminMsg(act === "disable" ? `已停用 ${name}` : `已启用 ${name}`, "ok");
+    } else if (act === "reset") {
+      const pw = prompt(`为「${name}」设置新密码（至少 6 位）`);
+      if (!pw) return;
+      if (pw.length < 6) { adminMsg("密码至少 6 位", "err"); return; }
+      await api(`/api/admin/users/${uid}`, {
+        method: "POST", body: JSON.stringify({ action: "reset_password", password: pw }),
+      });
+      adminMsg(`已重置 ${name} 的密码`, "ok");
+    } else if (act === "delete") {
+      if (!confirm(`彻底删除「${name}」及其全部主机、指令、审计？不可恢复。`)) return;
+      await fetch(`/api/admin/users/${uid}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete" }),
+      }).then(async (r) => {
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+      });
+      adminMsg(`已删除 ${name}`, "ok");
+    }
+    await adminLoad();
+  } catch (e) {
+    adminMsg(e.message, "err");
+  }
+}
+
+async function adminSaveSettings() {
+  const msg = $("#adminSetMsg");
+  const say = (t, cls) => { msg.textContent = t; msg.className = "form-msg " + cls; };
+  const payload = {
+    allow_register: $("#setAllowRegister").checked,
+    allow_guest: $("#setAllowGuest").checked,
+  };
+  try {
+    const r = await api("/api/admin/settings", {
+      method: "POST", body: JSON.stringify(payload),
+    });
+    say("设置已保存", "ok");
+    adminState.settings = r.settings;
+    state.engine = { ...(state.engine || {}), ...r.settings };
+    applyAuthPolicy();
+  } catch (e) {
+    say(e.message, "err");
+  }
+}
+
+/** 根据站点开关调整登录页：注册关了就隐藏注册入口。 */
+function applyAuthPolicy() {
+  const allowReg = state.engine && state.engine.allow_register !== false;
+  const regTab = $('.auth-tabs button[data-tab="register"]');
+  if (regTab) {
+    regTab.classList.toggle("hidden", !allowReg);
+    if (!allowReg && state.authMode === "register") setAuthMode("login");
+  }
+  const guestBtn = $("#btnGuest");
+  if (guestBtn) guestBtn.classList.toggle("hidden", !(state.engine && state.engine.guest_enabled));
 }
 
 document.addEventListener("DOMContentLoaded", () => {

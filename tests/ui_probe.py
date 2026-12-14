@@ -293,8 +293,8 @@ def main():
 
         check("主机列表渲染", cdp.wait_for("document.querySelectorAll('#hostList li[data-id]').length >= 1", 10),
               str(cdp.eval("document.querySelectorAll('#hostList li[data-id]').length")))
-        check("指令卡片 112 张",
-              cdp.wait_for("document.querySelectorAll('.preset-card').length === 112", 10),
+        check("指令卡片 145 张",
+              cdp.wait_for("document.querySelectorAll('.preset-card').length === 145", 10),
               str(cdp.eval("document.querySelectorAll('.preset-card').length")))
         opt_count = cdp.eval("document.querySelectorAll('#presetGroup option').length")
         check("分组下拉含全部内置组 + 我的指令",

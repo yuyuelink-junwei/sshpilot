@@ -76,7 +76,7 @@ def main():
         check("侧栏显示「游客」", st["userName"] == "游客", st["userName"])
         check("角色说明不含密码概念", "本浏览器" in (st["userRole"] or ""), st["userRole"])
         check("游客初始主机为空", st["hostsEmpty"], "")
-        check("内置指令仍可用（112 张卡片）", st["cards"] >= 112, str(st["cards"]))
+        check("内置指令仍可用（145 张卡片）", st["cards"] >= 145, str(st["cards"]))
 
         # ---------- 账号菜单：游客引导、隐藏改密
         cdp.eval("document.querySelector('#btnUserMenu').click(), true")

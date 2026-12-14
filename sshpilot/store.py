@@ -108,6 +108,11 @@ CREATE TABLE IF NOT EXISTS user_kv (
     PRIMARY KEY (user_id, key)
 );
 
+CREATE TABLE IF NOT EXISTS app_kv (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_presets_user ON custom_presets(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at);
 """
@@ -551,6 +556,95 @@ class Store:
         self.run("INSERT INTO user_kv (user_id,key,value) VALUES (?,?,?)"
                  " ON CONFLICT(user_id,key) DO UPDATE SET value=?",
                  (uid, key, blob, blob))
+
+    # ---------------------------------------------------------- 全站设置
+    def app_get(self, key: str, default=None):
+        row = self.one("SELECT value FROM app_kv WHERE key=?", (key,))
+        if row is None:
+            return default
+        try:
+            return json.loads(row["value"])
+        except Exception:
+            return row["value"]
+
+    def app_set(self, key: str, value):
+        blob = json.dumps(value, ensure_ascii=False)
+        self.run("INSERT INTO app_kv (key,value) VALUES (?,?)"
+                 " ON CONFLICT(key) DO UPDATE SET value=?", (key, blob, blob))
+
+    def app_all(self) -> dict:
+        out = {}
+        for r in self.all("SELECT key,value FROM app_kv"):
+            try:
+                out[r["key"]] = json.loads(r["value"])
+            except Exception:
+                out[r["key"]] = r["value"]
+        return out
+
+    # ---------------------------------------------------------- 管理后台
+    def admin_list_users(self) -> list[dict]:
+        """带统计的用户列表：主机数、自定义指令数、审计条数、有效会话数。"""
+        rows = self.all(
+            "SELECT u.id,u.username,u.role,u.status,u.created_at,u.last_login_at,"
+            "  (SELECT COUNT(*) FROM hosts h WHERE h.user_id=u.id) AS hosts,"
+            "  (SELECT COUNT(*) FROM custom_presets p WHERE p.user_id=u.id) AS presets,"
+            "  (SELECT COUNT(*) FROM audit a WHERE a.user_id=u.id) AS audits,"
+            "  (SELECT COUNT(*) FROM sessions s WHERE s.user_id=u.id"
+            "     AND s.expires_at > ?) AS sessions"
+            " FROM users u ORDER BY u.id", (int(time.time()),))
+        return [dict(r) for r in rows]
+
+    def admin_overview(self) -> dict:
+        def scalar(sql, args=()):
+            row = self.one(sql, args)
+            return (list(row)[0] if row else 0) or 0
+
+        return {
+            "users": scalar("SELECT COUNT(*) FROM users"),
+            "members": scalar("SELECT COUNT(*) FROM users WHERE role!='guest'"),
+            "guests": scalar("SELECT COUNT(*) FROM users WHERE role='guest'"),
+            "disabled": scalar("SELECT COUNT(*) FROM users WHERE status!='active'"),
+            "hosts": scalar("SELECT COUNT(*) FROM hosts"),
+            "presets": scalar("SELECT COUNT(*) FROM custom_presets"),
+            "audits": scalar("SELECT COUNT(*) FROM audit"),
+            "sessions": scalar(
+                "SELECT COUNT(*) FROM sessions WHERE expires_at > ?", (int(time.time()),)),
+        }
+
+    def set_user_status(self, uid: int, status: str) -> bool:
+        if status not in ("active", "disabled"):
+            raise ValueError("状态只能是 active / disabled")
+        row = self.user_by_id(uid)
+        if row is None:
+            raise KeyError("账号不存在")
+        if row["role"] == "admin":
+            raise ValueError("不能停用管理员账号")
+        self.run("UPDATE users SET status=? WHERE id=?", (status, uid))
+        if status == "disabled":
+            self.drop_user_sessions(uid)     # 停用后立刻踢下线
+        return True
+
+    def reset_user_password(self, uid: int, new_password: str) -> bool:
+        row = self.user_by_id(uid)
+        if row is None:
+            raise KeyError("账号不存在")
+        if row["role"] == "guest":
+            raise ValueError("游客账号没有密码，无需重置")
+        if len(new_password or "") < 6:
+            raise ValueError("新密码至少 6 位")
+        self.run("UPDATE users SET pw_hash=? WHERE id=?",
+                 (hash_password(new_password), uid))
+        self.drop_user_sessions(uid)
+        return True
+
+    def admin_delete_user(self, uid: int) -> bool:
+        """管理员删号：不允许删管理员自己，其余走 delete_user。"""
+        row = self.user_by_id(uid)
+        if row is None:
+            raise KeyError("账号不存在")
+        if row["role"] == "admin":
+            raise ValueError("不能删除管理员账号")
+        return self.delete_user(uid)
 
     # ---------------------------------------------------------- 种子数据
     def seed(self):

@@ -90,7 +90,9 @@ for p in presets.PRESETS:
     left = [t for t in TOKEN.findall(out) if t in declared]
     if left:
         fail(f"{p['id']}: 渲染后仍残留已声明占位符 {left}")
-    if missing:
+    # 必填参数本来就没有合理默认值（例如用户自己的公网 IP），允许为空
+    required = {x["name"] for x in p["params"] if x.get("required")}
+    if missing and (set(missing) - required):
         fail(f"{p['id']}: 默认值渲染报告缺失参数 {missing}")
 
 # 条件块开/关两种状态都要能渲染，且开关真正生效

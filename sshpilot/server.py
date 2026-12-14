@@ -255,6 +255,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- 账号
     def api_register(self):
+        if not self._register_allowed():
+            raise ApiError("管理员已关闭注册，请联系管理员开通账号", 403, "register_closed")
         data = self.read_json()
         username = (data.get("username") or "").strip()
         password = data.get("password") or ""
@@ -290,7 +292,7 @@ class Handler(BaseHTTPRequestHandler):
         同一浏览器靠 14 天有效的 sp_session 保持身份，所以下次打开还在。
         想换设备同步时再注册/登录即可。
         """
-        if not GUEST_ENABLED:
+        if not self._guest_allowed():
             raise ApiError("已关闭游客模式，请注册或登录", 403, "guest_disabled")
         self.store.cleanup_guests()
         row = self.store.create_guest()
@@ -343,14 +345,34 @@ class Handler(BaseHTTPRequestHandler):
         return out
 
     def _engine(self) -> dict:
+        is_guest = bool(self.user and self.user["role"] == "guest")
+        is_admin = bool(self.user and self.user["role"] == "admin")
         return {
             "paramiko": sshpool.PARAMIKO_OK,
             "paramiko_version": getattr(getattr(sshpool, "paramiko", None), "__version__", ""),
             "crypto": crypto.backend_name(DATA_DIR),
             "builtin_presets": len(presets.PRESETS),
-            "guest_enabled": GUEST_ENABLED,
-            "guest_perms": GUEST_PERMS if self.user and self.user["role"] == "guest" else None,
+            "guest_enabled": self._guest_allowed(),
+            "allow_register": self._register_allowed(),
+            "is_admin": is_admin,
+            "guest_perms": GUEST_PERMS if is_guest else None,
         }
+
+    # ---- 全站开关
+    def _guest_allowed(self) -> bool:
+        """CLI 的 --no-guest 是硬开关；后台设置只能在此基础上再关。"""
+        if not GUEST_ENABLED:
+            return False
+        return bool(self.store.app_get("allow_guest", True))
+
+    def _register_allowed(self) -> bool:
+        return bool(self.store.app_get("allow_register", True))
+
+    def require_admin(self):
+        user = self.require_user()
+        if user["role"] != "admin":
+            raise ApiError("需要管理员权限", 403, "forbidden")
+        return user
 
     # ---- 游客权限与临时主机
     def _is_guest(self) -> bool:
@@ -750,6 +772,75 @@ class Handler(BaseHTTPRequestHandler):
                 saved[key] = data[key]
         self.json({"ok": True, "settings": self._settings()})
 
+    # ---- 管理后台（仅管理员）
+    def api_admin_overview(self):
+        self.require_admin()
+        data = self.store.admin_overview()
+        data["settings"] = {
+            "allow_register": self._register_allowed(),
+            "allow_guest": self._guest_allowed(),
+            "guest_cli_disabled": not GUEST_ENABLED,
+        }
+        self.json({"ok": True, "overview": data})
+
+    def api_admin_users(self):
+        self.require_admin()
+        rows = self.store.admin_list_users()
+        me = self.user["id"]
+        for r in rows:
+            r["is_self"] = (r["id"] == me)
+            r["can_disable"] = (r["role"] != "admin")
+            r["can_delete"] = (r["role"] != "admin")
+            r["can_reset"] = (r["role"] != "guest")
+        self.json({"ok": True, "users": rows})
+
+    def api_admin_user_update(self, uid: str):
+        admin = self.require_admin()
+        try:
+            uid_int = int(uid)
+        except (TypeError, ValueError):
+            raise ApiError("用户 id 无效", 422, "invalid")
+        data = self.read_json()
+        action = data.get("action") or ""
+        try:
+            if action == "status":
+                self.store.set_user_status(uid_int, data.get("status") or "active")
+            elif action == "reset_password":
+                self.store.reset_user_password(uid_int, data.get("password") or "")
+            elif action == "delete":
+                if uid_int == admin["id"]:
+                    raise ValueError("不能删除当前登录的账号")
+                self.store.admin_delete_user(uid_int)
+            else:
+                raise ApiError("未知操作", 422, "invalid")
+        except ValueError as e:
+            raise ApiError(str(e), 422, "invalid")
+        except KeyError as e:
+            raise ApiError(str(e), 404, "not_found")
+        self.store.add_audit(admin["id"], None, "", f"admin-{action}",
+                             f"target={uid} {data.get('status') or ''}".strip())
+        self.json({"ok": True})
+
+    def api_admin_settings(self):
+        admin = self.require_admin()
+        data = self.read_json()
+        allowed = {"allow_register", "allow_guest"}
+        saved = {}
+        for key in allowed:
+            if key in data:
+                value = bool(data[key])
+                if key == "allow_guest" and not GUEST_ENABLED and value:
+                    raise ApiError("启动时用了 --no-guest，需去掉该参数才能重新开启游客",
+                                   422, "guest_cli_locked")
+                self.store.app_set(key, value)
+                saved[key] = value
+        self.store.add_audit(admin["id"], None, "", "admin-settings",
+                             json.dumps(saved, ensure_ascii=False))
+        self.json({"ok": True, "settings": {
+            "allow_register": self._register_allowed(),
+            "allow_guest": self._guest_allowed(),
+        }})
+
     # ---- 会话管理
     def api_sessions(self):
         user = self.require_user()
@@ -939,6 +1030,11 @@ ROUTES = {
     "POST /api/audit/clear": Handler.api_audit_clear,
     "POST /api/settings": Handler.api_settings,
     "GET /api/sessions": Handler.api_sessions,
+
+    # 管理后台
+    "GET /api/admin/overview": Handler.api_admin_overview,
+    "GET /api/admin/users": Handler.api_admin_users,
+    "POST /api/admin/settings": Handler.api_admin_settings,
 }
 
 REGEX_ROUTES = [
@@ -947,6 +1043,8 @@ REGEX_ROUTES = [
     (re.compile(r"^DELETE /api/presets/custom/(\d+)$"), Handler.api_custom_delete),
     (re.compile(r"^GET /api/presets/([a-z]+:[a-z0-9-]+|u\d+:\d+)$"), Handler.api_preset),
     (re.compile(r"^POST /api/sessions/([0-9a-f]{32})/close$"), Handler.api_session_close),
+    (re.compile(r"^POST /api/admin/users/(\d+)$"), Handler.api_admin_user_update),
+    (re.compile(r"^DELETE /api/admin/users/(\d+)$"), Handler.api_admin_user_update),
 ]
 
 

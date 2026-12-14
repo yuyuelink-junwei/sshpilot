@@ -249,6 +249,7 @@
     </div>
 
     <div class="modal-actions">
+      <button id="btnAdmin" class="ghost hidden">管理后台</button>
       <button id="btnLogout" class="ghost danger-text">退出登录</button>
       <span class="grow"></span>
       <button id="userCancel" class="ghost">关闭</button>
@@ -281,6 +282,79 @@
     </form>
     <button id="btnGuest" class="guest-enter">不登录，先直接用</button>
     <p class="auth-hint" id="authHint">初始账号 <b>admin / admin888</b>，登录后请在「账号」里改密码</p>
+  </div>
+</div>
+
+<!-- 管理后台 -->
+<div id="modalAdmin" class="modal hidden">
+  <div class="modal-card admin-card">
+    <div class="admin-head">
+      <h2>管理后台</h2>
+      <span class="grow"></span>
+      <button id="adminRefresh" class="ghost" title="刷新">⟳</button>
+      <button id="adminClose" class="ghost">关闭</button>
+    </div>
+
+    <nav class="admin-tabs">
+      <button class="active" data-atab="overview">概览</button>
+      <button data-atab="users">用户管理</button>
+      <button data-atab="settings">站点设置</button>
+    </nav>
+
+    <section class="admin-body" id="adminOverview">
+      <div class="stat-grid" id="adminStats"></div>
+    </section>
+
+    <section class="admin-body hidden" id="adminUsers">
+      <div class="admin-toolbar">
+        <input id="adminUserSearch" placeholder="搜索用户名…" />
+        <span class="grow"></span>
+        <label class="mon-auto">
+          <input type="checkbox" id="adminShowGuests" /> 显示游客账号
+        </label>
+      </div>
+      <div class="user-table-wrap">
+        <table class="user-table">
+          <thead>
+            <tr>
+              <th>账号</th><th>角色</th><th>状态</th>
+              <th>主机</th><th>指令</th><th>最近登录</th><th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="adminUserRows"></tbody>
+        </table>
+      </div>
+      <div id="adminUserMsg" class="form-msg"></div>
+    </section>
+
+    <section class="admin-body hidden" id="adminSettings">
+      <div class="setting-row">
+        <div>
+          <b>开放注册</b>
+          <small>关闭后登录页不再显示注册入口，只有管理员能开账号</small>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="setAllowRegister" />
+          <span></span>
+        </label>
+      </div>
+      <div class="setting-row">
+        <div>
+          <b>允许游客使用</b>
+          <small>关闭后必须登录才能进入；启动参数 --no-guest 会锁死此项</small>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="setAllowGuest" />
+          <span></span>
+        </label>
+      </div>
+      <div id="adminSetMsg" class="form-msg"></div>
+      <div class="admin-note">
+        <b>说明</b>
+        <p>管理员只能看到账号概况与统计，<strong>看不到其他账号保存的主机与密码</strong>。</p>
+        <p>停用账号会立刻踢掉该账号所有登录会话；重置密码同理。</p>
+      </div>
+    </section>
   </div>
 </div>
 

@@ -196,7 +196,7 @@ def main():
           cards: document.querySelectorAll('.preset-card').length
         }))()""")
         check("点 ⌘ 展开快捷指令", st3["shown"] and st3["listVisible"], json.dumps(st3))
-        check("指令卡片已渲染", st3["cards"] == 112, str(st3["cards"]))
+        check("指令卡片已渲染", st3["cards"] == 145, str(st3["cards"]))
 
         # 展开时不能盖住底部按键条
         overlap = cdp.eval("""(() => {

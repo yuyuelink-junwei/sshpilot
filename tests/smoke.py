@@ -220,7 +220,7 @@ def main():
     # ---- 基础
     st, d, _ = req("GET", "/api/state")
     check("GET /api/state", st == 200 and d.get("ok"))
-    check("内置指令 112 条", d.get("presets", {}).get("builtin_total") == 112,
+    check("内置指令 %d 条" % 145, d.get("presets", {}).get("builtin_total") == 145,
           str(d.get("presets", {}).get("builtin_total")))
     check("总数为内置+自定义",
           d.get("presets", {}).get("total")
@@ -228,8 +228,8 @@ def main():
           + d.get("presets", {}).get("custom_total"),
           str(d.get("presets")))
     groups = d.get("presets", {}).get("groups", [])
-    check("9 个内置分组 + 我的指令",
-          len([g for g in groups if not g.get("custom")]) == 9
+    check("12 个内置分组 + 我的指令",
+          len([g for g in groups if not g.get("custom")]) == 12
           and any(g.get("id") == "mine" for g in groups),
           str([g["id"] for g in groups]))
     check("paramiko 可用", d.get("engine", {}).get("paramiko") is True)
@@ -263,7 +263,7 @@ def main():
     st, d, _ = req("GET", "/api/presets")
     builtin = sum(1 for g in d.get("groups", []) if not g.get("custom")
                   for _ in g.get("items", []))
-    check("预设列表", st == 200 and builtin == 112, f"builtin={builtin}")
+    check("预设列表", st == 200 and builtin == 145, f"builtin={builtin}")
     st, d, _ = req("GET", "/api/presets/sbx:install")
     check("预设详情", st == 200 and "install.sh" in d.get("preset", {}).get("cmd", ""))
     st, d, _ = req("POST", "/api/presets/render", {

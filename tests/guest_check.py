@@ -125,8 +125,8 @@ def main():
     check("游客初始没有主机", len(st1.get("hosts") or []) == 0,
           f"hosts={len(st1.get('hosts') or [])}")
     check("游客审计为空", len(st1.get("audit") or []) == 0, "")
-    check("游客也能看到 112 条内置指令",
-          st1["presets"]["builtin_total"] == 112, str(st1["presets"]["builtin_total"]))
+    check("游客也能看到 145 条内置指令",
+          st1["presets"]["builtin_total"] == 145, str(st1["presets"]["builtin_total"]))
 
     # ---------- 3. 游客能建主机与自定义指令
     st, d = guest.post("/api/hosts", {

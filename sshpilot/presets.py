@@ -25,6 +25,9 @@ GROUPS = [
     {"id": "sys", "name": "系统巡检", "icon": "🩺", "desc": "CPU/内存/磁盘/进程/服务/时间"},
     {"id": "log", "name": "日志排查", "icon": "📜", "desc": "journalctl、tail、grep、nginx 日志统计"},
     {"id": "net", "name": "网络诊断", "icon": "🌐", "desc": "连通性、端口、抓包、DNS、防火墙"},
+    {"id": "mirror", "name": "软件源加速", "icon": "🪞", "desc": "apt/yum/pip/npm/docker 换源与回滚"},
+    {"id": "probe", "name": "网络探测", "icon": "🔍", "desc": "端口监听、扫描、路由、延迟、IP 归属"},
+    {"id": "unlock", "name": "解锁检测", "icon": "🎬", "desc": "流媒体与 AI 服务的地区可用性检测"},
 ]
 
 OS_CHOICES = ("linux", "windows", "any")
@@ -33,13 +36,19 @@ _PH = re.compile(r"{([a-z][a-z0-9_]{0,31})}")
 _COND = re.compile(r"{\?([a-z][a-z0-9_]{0,31})}(.*?){/\1}", re.S)
 
 
-def P(name, label, default="", help="", type="text", choices=None, placeholder=""):
-    """声明一个模板参数。"""
+def P(name, label, default="", help="", type="text", choices=None, placeholder="",
+      required=False):
+    """声明一个模板参数。
+
+    required=True 表示没有合理默认值、必须由用户填（例如自己的公网 IP），
+    这类参数允许 default 为空，渲染时会以 {name} 原样保留提示用户填写。
+    """
     return {
         "name": name, "label": label, "default": default, "help": help,
         "type": type, "choices": list(choices or []),
         "placeholder": placeholder or str(default or ""),
         "secret": type == "password",
+        "required": bool(required),
     }
 
 
@@ -958,8 +967,351 @@ NET = [
       tags=["mtu"]),
 ]
 
+MIRROR_HOSTS = [
+    "mirrors.tuna.tsinghua.edu.cn", "mirrors.aliyun.com",
+    "mirrors.ustc.edu.cn", "repo.huaweicloud.com", "mirrors.cloud.tencent.com",
+]
+
+
+# ---------------------------------------------------------------- 软件源加速
+MIRROR = [
+    X("mir:apt-ubuntu", "mirror", "Ubuntu 换国内源（sources.list）",
+      "sudo cp -a /etc/apt/sources.list /etc/apt/sources.list.bak-$(date +%F) 2>/dev/null || true\n"
+      "sudo sed -i -E 's#https?://[a-z0-9.-]+/ubuntu#https://{mirror}/ubuntu#g' "
+      "/etc/apt/sources.list\n"
+      "grep -E '^(deb|URIs)' /etc/apt/sources.list | head -5\n"
+      "sudo apt update",
+      desc="把 archive/security 等地址整体换成选定镜像，先自动备份。",
+      params=[P("mirror", "镜像站", "mirrors.tuna.tsinghua.edu.cn",
+                "只写域名，不要带 https://", type="choice", choices=MIRROR_HOSTS)],
+      tags=["apt", "ubuntu", "源"], danger=True),
+
+    X("mir:apt-debian", "mirror", "Debian 换国内源（sources.list）",
+      "sudo cp -a /etc/apt/sources.list /etc/apt/sources.list.bak-$(date +%F) 2>/dev/null || true\n"
+      "sudo sed -i -E 's#https?://[a-z0-9.-]+/debian#https://{mirror}/debian#g' "
+      "/etc/apt/sources.list\n"
+      "sudo apt update",
+      desc="Debian 11/12 通用，含 security 源。",
+      params=[P("mirror", "镜像站", "mirrors.tuna.tsinghua.edu.cn",
+                type="choice", choices=MIRROR_HOSTS)],
+      tags=["apt", "debian", "源"], danger=True),
+
+    X("mir:apt-deb822", "mirror", "Ubuntu 24.04+ 换源（.sources 新格式）",
+      "sudo cp -a /etc/apt/sources.list.d /etc/apt/sources.list.d.bak-$(date +%F) 2>/dev/null || true\n"
+      "sudo sed -i -E 's#https?://[a-z0-9.-]+/ubuntu#https://{mirror}/ubuntu#g' "
+      "/etc/apt/sources.list.d/*.sources\n"
+      "grep -h '^URIs' /etc/apt/sources.list.d/*.sources | head -5\n"
+      "sudo apt update",
+      desc="新版本 Ubuntu 用 deb822 格式，源在 /etc/apt/sources.list.d/*.sources。",
+      params=[P("mirror", "镜像站", "mirrors.tuna.tsinghua.edu.cn",
+                type="choice", choices=MIRROR_HOSTS)],
+      tags=["apt", "deb822", "源"], danger=True),
+
+    X("mir:yum", "mirror", "Rocky / Alma / CentOS 换源",
+      "sudo cp -a /etc/yum.repos.d /etc/yum.repos.d.bak-$(date +%F) 2>/dev/null || true\n"
+      "sudo sed -i -E "
+      "'s#https?://[a-z0-9.-]*(rockylinux|almalinux|centos)\\.org#https://{mirror}#g' "
+      "/etc/yum.repos.d/*.repo\n"
+      "sudo dnf clean all && sudo dnf makecache",
+      desc="替换 repo 文件里的镜像域名，先整目录备份。",
+      params=[P("mirror", "镜像站", "mirrors.aliyun.com",
+                type="choice", choices=MIRROR_HOSTS)],
+      tags=["yum", "dnf", "fedora", "源"], danger=True),
+
+    X("mir:pip", "mirror", "pip 换国内源",
+      "mkdir -p ~/.pip\n"
+      "printf '[global]\\nindex-url = https://{mirror}/pypi/web/simple\\n"
+      "trusted-host = {mirror}\\n' > ~/.pip/pip.conf\n"
+      "pip config list\n"
+      "pip config get global.index-url",
+      desc="写入 ~/.pip/pip.conf，仅影响当前用户。",
+      params=[P("mirror", "镜像站", "mirrors.aliyun.com",
+                type="choice",
+                choices=["mirrors.aliyun.com", "pypi.tuna.tsinghua.edu.cn",
+                         "mirrors.cloud.tencent.com", "repo.huaweicloud.com"])],
+      tags=["pip", "python", "源"]),
+
+    X("mir:npm", "mirror", "npm 换国内源",
+      "npm config set registry https://registry.npmmirror.com\n"
+      "npm config get registry",
+      desc="切到 npmmirror（原淘宝源）。",
+      tags=["npm", "node", "源"]),
+
+    X("mir:docker", "mirror", "Docker 配置镜像加速",
+      "sudo mkdir -p /etc/docker\n"
+      "sudo tee /etc/docker/daemon.json >/dev/null <<'EOF'\n"
+      "{\n"
+      "  \"registry-mirrors\": [\n"
+      "    \"https://docker.m.daocloud.io\",\n"
+      "    \"https://dockerproxy.com\",\n"
+      "    \"https://mirror.ccs.tencentyun.com\"\n"
+      "  ]\n"
+      "}\n"
+      "EOF\n"
+      "sudo systemctl daemon-reload && sudo systemctl restart docker\n"
+      "docker info | grep -A3 'Registry Mirrors'",
+      desc="写入 daemon.json 并重启 docker。已有配置请先备份。",
+      tags=["docker", "加速"], danger=True),
+
+    X("mir:backup-list", "mirror", "查看/恢复换源备份",
+      "ls -1dt /etc/apt/sources.list.bak-* /etc/apt/sources.list.d.bak-* "
+      "/etc/yum.repos.d.bak-* 2>/dev/null | head -10\n"
+      "echo '--- 恢复示例（把时间戳换成上面列出的）---'\n"
+      "echo 'sudo cp -a /etc/apt/sources.list.bak-YYYY-MM-DD /etc/apt/sources.list'",
+      desc="列出现有备份，附恢复命令示例。",
+      tags=["apt", "回滚"]),
+]
+
+
+# ---------------------------------------------------------------- 网络探测
+PROBE = [
+    X("prb:listen", "probe", "端口监听清单",
+      "sudo ss -lntup 2>/dev/null || sudo netstat -lntup",
+      desc="列出所有在监听的 TCP/UDP 端口及其进程。",
+      tags=["ss", "netstat", "端口"]),
+
+    X("prb:listen-port", "probe", "某个端口谁在监听",
+      "sudo ss -lntup | grep -E ':{port}\\b' || echo '端口 {port} 当前没有监听'",
+      desc="按端口号查占用进程。",
+      params=[P("port", "端口", "8080", type="int")],
+      tags=["ss", "端口"]),
+
+    X("prb:conn", "probe", "当前连接（按状态统计）",
+      "ss -tan state established | head -20\n"
+      "echo '--- 状态汇总 ---'\n"
+      "ss -tan | awk 'NR>1 {print $1}' | sort | uniq -c | sort -rn",
+      desc="看已建立连接与各状态分布。",
+      tags=["ss", "连接"]),
+
+    X("prb:scan-local", "probe", "本机端口扫描",
+      "if command -v nmap >/dev/null 2>&1; then\n"
+      "  sudo nmap -sT -p- --min-rate 3000 -T4 127.0.0.1\n"
+      "else\n"
+      "  echo '[未装 nmap，退回列出监听端口]'\n"
+      "  ss -lnt | awk 'NR>1 {print $4}' | sort -u\n"
+      "fi",
+      desc="有 nmap 做全端口扫描，没有就列出监听端口。",
+      tags=["nmap", "扫描"]),
+
+    X("prb:scan-host", "probe", "远程主机端口扫描",
+      "command -v nmap >/dev/null 2>&1 || { echo '需要 nmap: apt install -y nmap'; exit 1; }\n"
+      "sudo nmap -Pn -sT -sV --version-light -p {ports} {target}",
+      desc="对目标做 TCP 连接扫描并识别服务版本。",
+      params=[P("target", "目标地址", "192.168.1.1"),
+              P("ports", "端口范围", "1-1000", "如 22,80,443 或 1-65535")],
+      tags=["nmap", "扫描"], danger=True),
+
+    X("prb:scan-lan", "probe", "内网存活主机扫描",
+      "command -v nmap >/dev/null 2>&1 || { echo '需要 nmap: apt install -y nmap'; exit 1; }\n"
+      "sudo nmap -sn {cidr}",
+      desc="只探测存活，不扫端口，速度快。",
+      params=[P("cidr", "网段", "192.168.1.0/24")],
+      tags=["nmap", "存活"]),
+
+    X("prb:scan-top", "probe", "目标常用端口快速探测",
+      "for p in {ports}; do\n"
+      "  (timeout 2 bash -c \"</dev/tcp/{target}/$p\") 2>/dev/null && echo \"open  $p\" "
+      "|| echo \"close $p\"\n"
+      "done",
+      desc="不依赖 nmap，用 bash /dev/tcp 逐个试。",
+      params=[P("target", "目标地址", "192.168.1.1"),
+              P("ports", "端口列表", "22 80 443 3306 6379 8080", "空格分隔")],
+      tags=["tcp", "探测"]),
+
+    X("prb:trace-out", "probe", "去程路由追踪",
+      "command -v mtr >/dev/null 2>&1 && mtr -rwzc 20 {target} "
+      "|| traceroute -n -m 30 {target} 2>/dev/null "
+      "|| tracepath -n {target}",
+      desc="从本机出发到目标的路径与逐跳延迟。",
+      params=[P("target", "目标地址", "1.1.1.1")],
+      tags=["mtr", "traceroute", "去程"]),
+
+    X("prb:trace-back", "probe", "回程路由追踪（从本机回连你）",
+      "echo '需要你在本机的公网 IP，可先用「出口 IP 查询」拿到'\n"
+      "command -v mtr >/dev/null 2>&1 && mtr -rwzc 20 {my_ip} "
+      "|| traceroute -n -m 30 {my_ip} 2>/dev/null "
+      "|| tracepath -n {my_ip}",
+      desc="在目标机上反向追踪回你这边，配合去程看是否绕路。",
+      params=[P("my_ip", "你的公网 IP", "",
+                "必填。先用「出口 IP 查询」在你本地拿到", required=True)],
+      tags=["mtr", "回程"], danger=False),
+
+    X("prb:latency", "probe", "延迟与丢包测试",
+      "ping -c {count} -W 2 -i 0.3 {target}\n"
+      "echo '--- 汇总 ---'\n"
+      "ping -c {count} -q {target} | tail -2",
+      desc="指定次数 ping，看平均延迟与丢包率。",
+      params=[P("target", "目标地址", "1.1.1.1"),
+              P("count", "次数", "20", type="int")],
+      tags=["ping", "延迟"]),
+
+    X("prb:mtr", "probe", "逐跳延迟报告（mtr）",
+      "command -v mtr >/dev/null 2>&1 || echo '需要安装: apt install -y mtr-tiny'\n"
+      "sudo mtr -rwzc {count} {target}",
+      desc="每跳的丢包与延迟，定位在哪一段劣化。",
+      params=[P("target", "目标地址", "1.1.1.1"),
+              P("count", "探测次数", "30", type="int")],
+      tags=["mtr", "延迟"]),
+
+    X("prb:ip-local", "probe", "出口 IP 与归属查询",
+      "echo '--- ipinfo.io ---'\n"
+      "curl -s --max-time 10 https://ipinfo.io/json || true\n"
+      "echo\n"
+      "echo '--- Cloudflare trace ---'\n"
+      "curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace "
+      "| grep -E '^(ip|loc|colo|warp)=' || true",
+      desc="查本机对外的公网 IP、地区、机房与 WARP 状态。",
+      tags=["ip", "归属", "出口"]),
+
+    X("prb:ip-info", "probe", "查指定 IP 的归属",
+      "curl -s --max-time 10 'https://ipinfo.io/{ip}/json' || true\n"
+      "echo\n"
+      "curl -s --max-time 10 'https://api.ip.sb/geoip/{ip}' || true",
+      desc="两个数据源交叉看，含 ASN 与运营商。",
+      params=[P("ip", "IP 地址", "8.8.8.8")],
+      tags=["ip", "归属"]),
+
+    X("prb:route-table", "probe", "路由与网卡一览",
+      "ip -br a\n"
+      "echo '--- 默认路由 ---'\n"
+      "ip route show default\n"
+      "echo '--- 到 1.1.1.1 走哪条 ---'\n"
+      "ip route get 1.1.1.1",
+      desc="网卡地址、默认网关、目标路由选路。",
+      tags=["ip", "路由", "网卡"]),
+
+    X("prb:dns", "probe", "DNS 解析检查",
+      "echo '--- 系统解析器 ---'\n"
+      "cat /etc/resolv.conf | grep -v '^#'\n"
+      "echo '--- 解析结果 ---'\n"
+      "dig +short {domain} 2>/dev/null || nslookup {domain}\n"
+      "echo '--- 公共 DNS 对比 ---'\n"
+      "dig +short @223.5.5.5 {domain} 2>/dev/null || true\n"
+      "dig +short @8.8.8.8 {domain} 2>/dev/null || true",
+      desc="看本机 DNS 配置，并与阿里/谷歌公共 DNS 结果对比。",
+      params=[P("domain", "域名", "www.google.com")],
+      tags=["dns", "解析"]),
+
+    X("prb:all", "probe", "一键网络体检",
+      "echo '=== 网卡 ==='; ip -br a\n"
+      "echo '=== 默认路由 ==='; ip route show default\n"
+      "echo '=== 出口 IP ==='; "
+      "curl -s --max-time 8 https://www.cloudflare.com/cdn-cgi/trace "
+      "| grep -E '^(ip|loc|colo)=' || echo 无法获取\n"
+      "echo '=== 延迟 1.1.1.1 ==='; ping -c 5 -W 2 -q 1.1.1.1 | tail -2\n"
+      "echo '=== 去程路由 ==='; "
+      "mtr -rwzc 10 1.1.1.1 2>/dev/null || traceroute -n -m 10 1.1.1.1 2>/dev/null "
+      "|| echo 未安装 mtr/traceroute\n"
+      "echo '=== 监听端口 ==='; ss -lnt | head -10",
+      desc="网卡、路由、出口 IP、延迟、去程、端口一次看完。",
+      tags=["体检", "综合"]),
+]
+
+
+# ---------------------------------------------------------------- 解锁检测
+NETFLIX_CHECK = (
+    "code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 12 "
+    "-A 'Mozilla/5.0' https://www.netflix.com/title/81215567)\n"
+    "case \"$code\" in\n"
+    "  200) echo 'Netflix 自制剧: 可访问 —— 该地区大概率已解锁' ;;\n"
+    "  404) echo 'Netflix 自制剧: 404 —— 该地区受限' ;;\n"
+    "  *)   echo \"Netflix: HTTP $code —— 可能被中间设备或代理拦截\" ;;\n"
+    "esac"
+)
+
+UNLOCK = [
+    X("ulk:netflix", "unlock", "Netflix 解锁检测",
+      "sudo true 2>/dev/null || true\n" + NETFLIX_CHECK,
+      desc="用自制剧页面判断地区可用性，轻量、无需第三方脚本。",
+      tags=["netflix", "流媒体", "解锁"]),
+
+    X("ulk:disney", "unlock", "Disney+ 解锁检测",
+      "code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 12 "
+      "-A 'Mozilla/5.0' https://www.disneyplus.com/)\n"
+      "echo \"disneyplus.com: HTTP $code\"\n"
+      "curl -s --max-time 12 -A 'Mozilla/5.0' -L https://www.disneyplus.com/ "
+      "| grep -oE '\"(countryCode|region)\":\"[A-Z]{2}\"' | head -3",
+      desc="看首页状态码与返回的地区代码。",
+      tags=["disney", "流媒体", "解锁"]),
+
+    X("ulk:youtube", "unlock", "YouTube Premium 地区",
+      "echo '--- 地区代码 ---'\n"
+      "curl -s --max-time 12 -A 'Mozilla/5.0' https://www.youtube.com/premium "
+      "| grep -oE 'countryCode\":\"[A-Z]{2}\"' | head -2\n"
+      "echo '--- 是否可订购 ---'\n"
+      "curl -s -o /dev/null -w 'premium 页面: %{http_code}\\n' --max-time 12 "
+      "-A 'Mozilla/5.0' https://www.youtube.com/premium",
+      desc="返回地区代码，页面能开通常代表该区可订阅。",
+      tags=["youtube", "流媒体", "解锁"]),
+
+    X("ulk:stream-all", "unlock", "流媒体综合检测",
+      "chk() { curl -s -o /dev/null -w \"$1: %{http_code}\\n\" --max-time 12 "
+      "-A 'Mozilla/5.0' \"$2\"; }\n"
+      "chk 'Netflix  ' https://www.netflix.com/title/81215567\n"
+      "chk 'Disney+  ' https://www.disneyplus.com/\n"
+      "chk 'Prime    ' https://www.primevideo.com/\n"
+      "chk 'YouTube  ' https://www.youtube.com/premium\n"
+      "chk 'HBO Max  ' https://www.max.com/\n"
+      "chk 'Spotify  ' https://www.spotify.com/\n"
+      "echo '--- 出口地区 ---'\n"
+      "curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace "
+      "| grep -E '^(ip|loc)='",
+      desc="一次跑完常见平台状态码，200 通常代表可访问。",
+      tags=["流媒体", "综合", "解锁"]),
+
+    X("ulk:chatgpt", "unlock", "ChatGPT / OpenAI 解锁检测",
+      "echo '--- Cloudflare trace（经 chat.openai.com）---'\n"
+      "curl -s --max-time 12 https://chat.openai.com/cdn-cgi/trace "
+      "| grep -E '^(ip|loc|colo)=' || echo '无法连接 chat.openai.com'\n"
+      "echo '--- API 可达性 ---'\n"
+      "curl -s -o /dev/null -w 'api.openai.com: %{http_code}\\n' --max-time 12 "
+      "https://api.openai.com/compliance/cookie_requirements",
+      desc="trace 能返回 loc 且 API 不是 403，通常代表可用。",
+      tags=["chatgpt", "openai", "ai", "解锁"]),
+
+    X("ulk:claude", "unlock", "Claude 解锁检测",
+      "curl -s --max-time 12 https://claude.ai/cdn-cgi/trace "
+      "| grep -E '^(ip|loc|colo)=' || echo '无法连接 claude.ai'\n"
+      "curl -s -o /dev/null -w 'claude.ai: %{http_code}\\n' --max-time 12 "
+      "-A 'Mozilla/5.0' https://claude.ai/",
+      desc="返回地区代码代表网络可达，页面 403 多为地区限制。",
+      tags=["claude", "anthropic", "ai", "解锁"]),
+
+    X("ulk:gemini", "unlock", "Gemini 解锁检测",
+      "curl -s -o /dev/null -w 'gemini.google.com: %{http_code}\\n' --max-time 12 "
+      "-A 'Mozilla/5.0' https://gemini.google.com/app\n"
+      "curl -s -o /dev/null -w 'aistudio.google.com: %{http_code}\\n' --max-time 12 "
+      "-A 'Mozilla/5.0' https://aistudio.google.com/",
+      desc="首页 200 且无重定向到 unsupported 通常可用。",
+      tags=["gemini", "google", "ai", "解锁"]),
+
+    X("ulk:ai-all", "unlock", "AI 服务综合检测",
+      "chk() { curl -s -o /dev/null -w \"$1: %{http_code}\\n\" --max-time 12 "
+      "-A 'Mozilla/5.0' \"$2\"; }\n"
+      "chk 'ChatGPT   ' https://chat.openai.com/\n"
+      "chk 'OpenAI API' https://api.openai.com/v1/models\n"
+      "chk 'Claude    ' https://claude.ai/\n"
+      "chk 'Gemini    ' https://gemini.google.com/app\n"
+      "chk 'Copilot   ' https://copilot.microsoft.com/\n"
+      "chk 'Perplexity' https://www.perplexity.ai/\n"
+      "echo '--- 出口地区 ---'\n"
+      "curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace "
+      "| grep -E '^(ip|loc)='",
+      desc="常见 AI 服务状态码 + 出口地区，判断是否被墙/限区。",
+      tags=["ai", "综合", "解锁"]),
+
+    X("ulk:region-script", "unlock", "完整地区检测脚本",
+      "bash <(curl -sL https://Check.Place) -N",
+      desc="社区常用的流媒体/AI 综合检测脚本，会联网下载并执行，"
+           "结果最全但依赖第三方站点。",
+      tags=["脚本", "综合"], danger=True,
+      note="执行前可先访问该站点确认内容。"),
+]
+
+
 PRESETS = (
     SINGBOX + DOCKER + SSH + FTP + SMB + FILE + SYS + LOG + NET
+    + MIRROR + PROBE + UNLOCK
 )
 
 
