@@ -55,7 +55,7 @@ def main():
           f"   登录: {'✔' if cookie else '✘'}")
 
     code = get(f"{base}/api/state")
-    print(f"  无凭据 /api/state            -> {code}  {'✔ 401' if code == 401 else '✘ 期望 401'}")
+    print(f"  未登录 /api/state            -> {code}  {'✔ 401' if code == 401 else '✘ 期望 401'}")
     code = get(f"{base}/api/state", cookie)
     print(f"  登录后 /api/state            -> {code}  {'✔' if code == 200 else '✘'}")
     code = get(f"{base}/" + (f"?token={token}" if token else ""))

@@ -35,8 +35,8 @@
 SSHPilot 能凭浏览器操作任意 SSH 主机，**访问权限等同于服务器上保存的所有 SSH 凭据**。
 它的定位是**个人 / 小团队内网工具**。上线前至少做到：
 
-- 必须设置访问口令（`--password` 或 `SSHPILOT_PASSWORD`），不能留空
-- 对外一律走 HTTPS（见 [第 7 节](#7-反向代理与-https)），Basic 口令是明文传输的
+- 公网部署请加 `--no-guest`，否则任何人都能匿名连你服务器上的 SSH 目标
+- 对外一律走 HTTPS（见 [第 7 节](#7-反向代理与-https)），登录请求是明文 POST
 - 更稳的做法：只监听 `127.0.0.1`，交给反向代理 + VPN / IP 白名单
 
 ### 2.2 需要部署哪些文件
@@ -53,9 +53,8 @@ data/                  运行时自动创建，不要从开发机拷过来
 
 `vendor/`、`__pycache__/`、`data/`、`tests/` 都不需要部署。
 
-> `data/` 里是 `secret.key`（凭据加密密钥）、`access_token.txt`（访问口令）、
-> `sshpilot.db`（含加密后的 SSH 密码）。**换机器时不要拷这些**，让目标机自己生成，
-> 然后重新录一遍主机凭据。
+> `data/` 里是 `secret.key`（凭据加密密钥）和 `sshpilot.db`（账号、主机、含加密后的
+> SSH 密码）。**换机器时不要拷这些**，让目标机自己生成，然后重新录一遍主机凭据。
 
 ### 2.3 端口
 
@@ -81,8 +80,8 @@ python run.py --host 0.0.0.0 --port 8081 --no-guest
 - 每个账号的主机、自定义指令、审计日志、个人设置**完全隔离**
 - 默认管理员与普通账号权限相同；`role` 只用于标识展示，没有额外管理后台
 
-> 账号与游客都是应用层隔离，不替代部署层防护。对外暴露时仍建议保留
-> `--password`（HTTP Basic）并套 HTTPS，见 [第 7 节](#7-反向代理与-https)。
+> 账号与游客都是应用层隔离，不替代网络层防护。对外暴露时请套 HTTPS
+> 并考虑加 IP 白名单，见 [第 7 节](#7-反向代理与-https)。
 >
 > 如果这台机器只给可信内网用，`--no-guest` 关掉游客模式能少一层管理负担；
 > 如果只是自己或少数人临时用，保持默认（游客可进）最省事。
@@ -102,11 +101,11 @@ python -m pip install -r requirements.txt
 # 只在本机用
 python run.py
 
-# 局域网访问（自动生成访问口令并打印）
+# 局域网访问（默认允许游客，登录后解锁高级功能）
 python run.py --host 0.0.0.0 --port 8081
 
-# 指定口令
-python run.py --host 0.0.0.0 --port 8081 --password 你的口令
+# 强制登录（关闭游客模式）
+python run.py --host 0.0.0.0 --port 8081 --no-guest
 ```
 
 启动后终端会打印可访问地址：
@@ -115,7 +114,8 @@ python run.py --host 0.0.0.0 --port 8081 --password 你的口令
 SSHPilot 已启动，监听 0.0.0.0:8081
   局域网  : http://10.0.1.29:8081
   本机访问: http://127.0.0.1:8081
-  访问认证: 已开启（HTTP Basic，用户名任意，密码为设置的口令）
+  初始账号: admin / admin888   ← 请登录后立即改密码
+  游客模式: 已开启（不登录即可用；主机只存内存，自定义指令与监控需登录）
 ```
 
 ### 命令行参数
@@ -124,7 +124,7 @@ SSHPilot 已启动，监听 0.0.0.0:8081
 |---|---|---|
 | `--host` | `127.0.0.1` | 监听地址，内网访问用 `0.0.0.0` |
 | `--port` | `8790` | 端口，建议 `8081` |
-| `--password` | 空 | 访问口令；监听非回环且未指定时会**自动生成**并写入 `data/access_token.txt` |
+| `--no-guest` | 关 | 关闭游客模式，强制注册或登录后才能使用 |
 | `--no-auth` | 关 | 关闭访问认证（内网暴露时不建议） |
 | `--no-browser` | 关 | 启动后不自动打开浏览器 |
 
@@ -134,7 +134,7 @@ SSHPilot 已启动，监听 0.0.0.0:8081
 |---|---|
 | `SSHPILOT_HOST` | 同 `--host` |
 | `SSHPILOT_PORT` | 同 `--port` |
-| `SSHPILOT_PASSWORD` | 同 `--password` |
+| — | 无其他必填变量 |
 | `SSHPILOT_DATA` | 数据目录路径，默认 `<项目>/data` |
 
 ### 离线 / 免安装依赖
@@ -198,8 +198,8 @@ WorkingDirectory=/opt/sshpilot
 # 只监听回环 + 反代（推荐）；要直接内网访问改成 0.0.0.0
 Environment=SSHPILOT_HOST=127.0.0.1
 Environment=SSHPILOT_PORT=8081
-# 访问口令：建议放这里或用 EnvironmentFile
-Environment=SSHPILOT_PASSWORD=改成够长的随机串
+# 公网部署建议强制登录（注释掉则允许游客）
+# 在 ExecStart 末尾加 --no-guest 即可
 ExecStart=/opt/sshpilot/.venv/bin/python /opt/sshpilot/run.py --no-browser
 Restart=on-failure
 RestartSec=3
@@ -215,7 +215,7 @@ ReadWritePaths=/opt/sshpilot/data
 WantedBy=multi-user.target
 ```
 
-> 口令也可以用 `EnvironmentFile=/etc/sshpilot.env`（权限 600）管理，避免出现在 unit 里被 `systemctl cat` 看到。
+> 想让服务只对内网开放时，保持 `SSHPILOT_HOST=127.0.0.1` 并让反向代理做来源限制。
 
 ### 4.3 启动
 
@@ -243,7 +243,7 @@ nssm install SSHPilot "C:\Python312\python.exe" "-X utf8 C:\sshpilot\run.py --ho
 nssm set SSHPilot AppDirectory C:\sshpilot
 nssm set SSHPilot AppStdout C:\sshpilot\data\service.log
 nssm set SSHPilot AppStderr C:\sshpilot\data\service.err
-nssm set SSHPilot AppEnvironmentExtra SSHPILOT_PASSWORD=改成你的口令
+nssm set SSHPilot AppEnvironmentExtra SSHPILOT_HOST=0.0.0.0
 nssm set SSHPilot Start SERVICE_AUTO_START
 nssm start SSHPilot
 ```
@@ -277,8 +277,6 @@ Register-ScheduledTask -TaskName "SSHPilot" -Action $act -Trigger $trg -Settings
 ### 6.1 compose（推荐）
 
 ```bash
-# 口令通过环境变量传，别写进镜像
-export SSHPILOT_PASSWORD='改成够长的随机串'
 docker compose up -d
 docker compose logs -f
 ```
@@ -292,7 +290,7 @@ docker build -t sshpilot .
 
 docker run -d --name sshpilot \
   -p 8081:8081 \
-  -e SSHPILOT_PASSWORD='改成够长的随机串' \
+
   -v sshpilot-data:/app/data \
   --restart unless-stopped \
   sshpilot
@@ -309,7 +307,7 @@ docker run -d --name sshpilot \
 
 ## 7. 反向代理与 HTTPS
 
-Basic 认证口令是明文传输，**跨网络必须上 TLS**。
+登录密码与终端内容都是明文传输，**跨网络必须上 TLS**。
 
 ### 7.1 Caddy（最省事，自动签证书）
 
@@ -382,7 +380,8 @@ location / {
 
 上线前逐条对照：
 
-- [ ] **设置了访问口令**，且长度 ≥ 12、非字典词（`--password` / `SSHPILOT_PASSWORD`）
+- [ ] **改掉默认的 admin / admin888**（登录后左下角账号卡片 → 修改密码）
+- [ ] 公网部署时加 `--no-guest`，关闭匿名访问
 - [ ] **对外走 HTTPS**，程序只监听 `127.0.0.1`
 - [ ] **`data/` 权限收紧**：`chmod 700 data && chmod 600 data/*`
 - [ ] **`data/secret.key` 已备份**且不入库、不入镜像、不进 git（`.gitignore` 已覆盖）
@@ -414,7 +413,6 @@ sudo systemctl start sshpilot
 |---|---|---|
 | `data/secret.key` | 凭据加密密钥 | 已保存的 SSH 密码**全部无法解密**，需重新录入 |
 | `data/sshpilot.db` | 账号、主机、自定义指令、审计、设置 | 账号与全部配置丢失 |
-| `data/access_token.txt` | 自动生成的访问口令 | 重启会重新生成，旧口令失效 |
 
 > 数据库里的账号密码是 PBKDF2 哈希，不可逆；但 `secret.key` + 数据库一起泄露，
 > 就等于所有 SSH 凭据泄露。备份文件请加密保存，别放进公开仓库。

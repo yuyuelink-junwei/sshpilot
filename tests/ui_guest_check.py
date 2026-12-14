@@ -118,46 +118,99 @@ def main():
               back["authHidden"] and back["userName"] == "游客",
               json.dumps(back, ensure_ascii=False))
 
-        # ---------- 游客建一条自定义指令
+        # ---------- 游客点「＋ 指令」应被引导去登录（不能保存自定义指令）
         cdp.eval("document.querySelector('#btnNewPreset').click(), true")
-        time.sleep(0.4)
+        time.sleep(0.8)
+        gate = cdp.eval("""(() => ({
+          authVisible: !document.querySelector('#auth').classList.contains('hidden'),
+          msg: (document.querySelector('#authMsg')||{}).textContent || '',
+          locked: document.querySelector('#btnNewPreset').classList.contains('locked')
+        }))()""")
+        check("游客点「＋ 指令」引导登录", gate["authVisible"], json.dumps(gate, ensure_ascii=False))
+        check("提示说明注册后可保存指令", "保存" in (gate["msg"] or ""), gate["msg"])
+        check("新增指令按钮显示锁定标记", gate["locked"], "")
+
+        # 回到游客态
+        cdp.eval("document.querySelector('#btnGuest').click(), true")
+        time.sleep(2.6)
+
+        # ---------- 监控页签应显示「需要登录」
         cdp.eval("""(() => {
-          document.querySelector('#pTitle').value = '游客自建指令';
-          document.querySelector('#pCmd').value = 'uptime';
-          document.querySelector('#presetSave').click();
+          Array.from(document.querySelectorAll('.panel-tabs button'))
+            .find(b => b.dataset.panel === 'monitor').click();
           return true;
         })()""")
-        time.sleep(2.2)
-        made = cdp.eval("""(() => ({
-          found: Array.from(document.querySelectorAll('.preset-card'))
-            .some(e => e.textContent.includes('游客自建指令')),
-          customTotal: (state.presets && state.presets.custom_total) || 0
-        }))()""")
-        check("游客可以新增自定义指令", made["found"], json.dumps(made, ensure_ascii=False))
+        time.sleep(0.8)
+        mon = cdp.eval("""(() => {
+          const body = document.querySelector('#monBody');
+          const tab = Array.from(document.querySelectorAll('.panel-tabs button'))
+            .find(b => b.dataset.panel === 'monitor');
+          return {
+            lockedTab: tab.classList.contains('locked'),
+            text: (body.textContent||'').slice(0, 80),
+            hasLoginBtn: !!document.querySelector('#monGoLogin'),
+            cards: body.querySelectorAll('.mon-card').length
+          };
+        })()""")
+        check("监控页签显示锁定标记", mon["lockedTab"], json.dumps(mon, ensure_ascii=False))
+        check("监控页引导登录（不请求数据）",
+              mon["hasLoginBtn"] and mon["cards"] == 0, json.dumps(mon, ensure_ascii=False))
+        check("监控提示文案正确", "登录" in (mon["text"] or ""), mon["text"])
 
-        # ---------- 刷新后仍是同一个游客、指令还在
+        # 切回执行页
+        cdp.eval("""(() => {
+          Array.from(document.querySelectorAll('.panel-tabs button'))
+            .find(b => b.dataset.panel === 'run').click();
+          return true;
+        })()""")
+        time.sleep(0.4)
+
+        # ---------- 游客可以加主机（只在内存里），刷新后仍在
+        cdp.eval("document.querySelector('#btnNewHost').click(), true")
+        time.sleep(0.4)
+        cdp.eval("""(() => {
+          document.querySelector('#hName').value = '游客临时机';
+          document.querySelector('#hHost').value = '127.0.0.1';
+          document.querySelector('#hPort').value = '2222';
+          document.querySelector('#hUser').value = 'demo';
+          document.querySelector('#hSecret').value = 'demo1234';
+          document.querySelector('#hostSave').click();
+          return true;
+        })()""")
+        time.sleep(2.0)
+        host_added = cdp.eval("""(() => {
+          const li = Array.from(document.querySelectorAll('#hostList li[data-id]'))
+            .find(e => e.textContent.includes('游客临时机'));
+          return {found: !!li, hasTmpBadge: li ? !!li.querySelector('.tmp-badge') : false,
+                  total: document.querySelectorAll('#hostList li[data-id]').length};
+        })()""")
+        check("游客可以添加主机", host_added["found"], json.dumps(host_added, ensure_ascii=False))
+        check("主机标记为「临时」", host_added["hasTmpBadge"],
+              json.dumps(host_added, ensure_ascii=False))
+
+        # ---------- 刷新后仍是同一个游客、主机还在（会话内有效）
         cdp.call("Page.navigate", {"url": base + "/" + q})
         time.sleep(3.2)
         again = cdp.eval("""(() => ({
           authHidden: document.querySelector('#auth').classList.contains('hidden'),
           userName: (document.querySelector('#userName')||{}).textContent,
-          found: Array.from(document.querySelectorAll('.preset-card'))
-            .some(e => e.textContent.includes('游客自建指令'))
+          found: Array.from(document.querySelectorAll('#hostList li[data-id]'))
+            .some(e => e.textContent.includes('游客临时机'))
         }))()""")
         check("刷新后仍是游客身份（免登录）", again["authHidden"] and again["userName"] == "游客",
               json.dumps(again, ensure_ascii=False))
-        check("刷新后游客数据还在", again["found"], json.dumps(again, ensure_ascii=False))
+        check("刷新后游客的临时主机还在", again["found"], json.dumps(again, ensure_ascii=False))
 
-        # ---------- admin 看不到游客的指令
+        # ---------- admin 看不到游客的临时主机
         cookie = http_login(base, token)
         import urllib.request
         req = urllib.request.Request(base + "/api/state",
                                      headers={"Cookie": cookie} if cookie else {})
         with urllib.request.urlopen(req, timeout=10) as r:
             ast = json.load(r)
-        check("admin 看不到游客的自定义指令",
-              ast["presets"]["custom_total"] == 0,
-              str(ast["presets"]["custom_total"]))
+        names = [h["name"] for h in ast.get("hosts") or []]
+        check("admin 看不到游客的临时主机",
+              "游客临时机" not in names, str(names))
 
         # ---------- 关闭提示条
         cdp.eval("document.querySelector('#gbClose').click(), true")

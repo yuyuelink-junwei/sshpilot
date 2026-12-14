@@ -184,8 +184,19 @@ class SessionPool:
         self.lock = threading.RLock()
 
     # ------------------------------------------------------ 交互式
+    def _secret_of(self, uid: int, host: dict) -> dict:
+        """取连接凭据。
+
+        正式账号的主机凭据加密存库；游客的临时主机只活在内存里，
+        明文凭据直接挂在 host["_secret"] 上，不落库、退出即清。
+        """
+        if host.get("_secret") is not None or host.get("_passphrase") is not None:
+            return {"secret": host.get("_secret") or "",
+                    "passphrase": host.get("_passphrase") or ""}
+        return self.store.get_host_secret(uid, host["id"])
+
     def open(self, uid: int, host: dict, cols=120, rows=32) -> Session:
-        secret = self.store.get_host_secret(uid, host["id"])
+        secret = self._secret_of(uid, host)
         client = build_client(host, secret)
         try:
             chan = client.invoke_shell(
@@ -248,7 +259,7 @@ class SessionPool:
             raise ValueError("命令为空")
         if not allow_write:
             raise PermissionError("当前为只读模式，已拦截命令执行")
-        secret = self.store.get_host_secret(uid, host["id"])
+        secret = self._secret_of(uid, host)
         client = build_client(host, secret)
         started = time.time()
         try:
@@ -284,7 +295,7 @@ class SessionPool:
 
     # ------------------------------------------------------ SFTP
     def _sftp(self, uid: int, host: dict):
-        secret = self.store.get_host_secret(uid, host["id"])
+        secret = self._secret_of(uid, host)
         client = build_client(host, secret)
         try:
             sftp = client.open_sftp()

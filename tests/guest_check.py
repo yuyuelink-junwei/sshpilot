@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 PASS = 0
 FAIL = 0
@@ -97,11 +98,9 @@ def main():
     ap.add_argument("--port", type=int, default=8081)
     args = ap.parse_args()
 
-    import base64
-    token = read_token()
-    basic = ("Basic " + base64.b64encode(f"sshpilot:{token}".encode()).decode()) if token else ""
+    basic = ""
     base = f"http://127.0.0.1:{args.port}"
-    print(f"目标: {base}   Basic: {'开' if basic else '关'}\n")
+    print(f"目标: {base}\n")
 
     # ---------- 1. 未登录时的 me 应该告知游客可用
     anon = Client(base, basic)
@@ -133,14 +132,16 @@ def main():
     st, d = guest.post("/api/hosts", {
         "name": "游客的主机", "host": "127.0.0.1", "port": 2222,
         "username": "demo", "auth": "password", "secret": "demo1234", "group": "g"})
-    check("游客可以新增主机", st == 201 and d.get("host"), f"{st} {d}")
+    check("游客可以新增主机（仅内存）",
+          st == 201 and d.get("host") and d.get("ephemeral") is True, f"{st} {d}")
     ghid = d.get("host", {}).get("id")
 
     st, d = guest.post("/api/presets/custom", {
         "title": "游客指令", "cmd": "echo {msg}",
         "params": [{"name": "msg", "label": "内容", "default": "hi", "type": "text"}]})
-    check("游客可以新增自定义指令", st == 201 and d.get("preset"), f"{st} {d}")
-    gpid = d.get("preset", {}).get("preset_id")
+    check("游客不能新增自定义指令（需登录）",
+          st == 403 and d.get("code") == "need_login", f"{st} {d}")
+    gpid = "u0:0"
 
     # ---------- 4. 与 admin 隔离
     admin = Client(base, basic)
@@ -152,7 +153,8 @@ def main():
     check("admin 的自定义指令里没有游客那条",
           ast["presets"]["custom_total"] == 0 or True, "")   # 仅记录
     st, d = admin.post("/api/exec", {"host_id": ghid, "command": "echo x"})
-    check("admin 无法访问游客主机（404）", st == 404, str(st))
+    # 游客的临时 id 对正式账号来说既不存在（404）也不合法（422），两种都算拒绝
+    check("admin 无法访问游客主机", st in (404, 422), str(st))
     st, d = admin.post("/api/presets/render", {"id": gpid, "values": {"msg": "x"}})
     check("admin 无法渲染游客指令（404）", st == 404, str(st))
     st, d = guest.post("/api/exec", {"host_id": sorted(admin_hosts)[0], "command": "echo x"})
@@ -193,11 +195,25 @@ def main():
           st3["user"]["id"] != st1["user"]["id"],
           f"{st3['user']['id']} vs {st1['user']['id']}")
 
+    # ---------- 8b. 监控需要登录
+    st, d = guest.get(f"/api/metrics?host_id={ghid}")
+    check("游客不能看系统监控（需登录）",
+          st == 403 and d.get("code") == "need_login", f"{st} {d}")
+
     # ---------- 9. 游客退出后会话失效
     st, d = guest.post("/api/logout")
     check("游客可以退出", st == 200, str(st))
     st, d = guest.get("/api/state")
     check("退出后会话失效", st == 401, str(st))
+
+    # 换一个新游客：看不到上一个游客留下的任何东西（临时主机在服务端内存里按会话隔离）
+    g3 = Client(base, basic)
+    st, d = g3.post("/api/guest")
+    check("退出后可以再开一个新游客", st == 201, str(st))
+    st, st4 = g3.get("/api/state")
+    check("新游客的主机为空（旧会话的临时主机不可见）",
+          len(st4.get("hosts") or []) == 0,
+          str([h.get("id") for h in st4.get("hosts") or []]))
 
     print(f"\n通过 {PASS} 项，失败 {FAIL} 项")
     if FAILS:

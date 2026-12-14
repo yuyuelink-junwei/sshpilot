@@ -104,11 +104,9 @@ def main():
     ap.add_argument("--port", type=int, default=8081)
     args = ap.parse_args()
 
-    import base64
-    token = read_token()
-    basic = ("Basic " + base64.b64encode(f"sshpilot:{token}".encode()).decode()) if token else ""
+    basic = ""
     base = f"http://127.0.0.1:{args.port}"
-    print(f"目标: {base}   Basic: {'开' if basic else '关'}\n")
+    print(f"目标: {base}\n")
 
     # ---------- 1. 未登录
     anon = Client(base, basic)

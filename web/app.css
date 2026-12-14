@@ -712,3 +712,41 @@ input:focus, select:focus, textarea:focus {
   .guest-bar .gb-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .guest-enter { padding: 12px; }
 }
+
+/* ============================================================
+   游客态的功能门控：锁定样式 / 临时主机角标 / 引导卡片
+   ============================================================ */
+button.locked {
+  position: relative;
+  opacity: .55;
+}
+button.locked::after {
+  content: "🔒";
+  position: absolute; top: -5px; right: -5px;
+  font-size: 10px; line-height: 1;
+}
+.panel-tabs button.locked { color: #7d8ba1; }
+.panel-tabs button.locked::after {
+  content: "锁";
+  margin-left: 3px; font-size: 9px;
+  padding: 0 3px; border-radius: 5px;
+  background: #3a2f14; color: #f0a020;
+}
+
+/* 主机列表里的「临时」角标 */
+.tmp-badge {
+  margin-left: 6px; padding: 0 5px; border-radius: 7px;
+  font-size: 9px; font-weight: 500; vertical-align: 1px;
+  background: #2a2416; color: #e8c86a; border: 1px solid #4a3f22;
+}
+
+/* 需要登录的引导卡片 */
+.lock-box {
+  margin: 8px 0; padding: 20px 16px;
+  background: var(--bg-3); border: 1px dashed #3a4a63; border-radius: 10px;
+  text-align: center; font-size: 12px; color: #a8b6c9; line-height: 1.7;
+}
+.lock-box .lock-icon { font-size: 22px; margin-bottom: 6px; }
+.lock-box b { display: block; color: var(--fg); font-size: 13px; margin-bottom: 6px; }
+.lock-box p { margin: 0 0 12px; }
+.lock-box button { padding: 9px 18px; font-size: 13px; }

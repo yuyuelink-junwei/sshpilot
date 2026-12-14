@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """SSHPilot 启动入口。
 
-    python run.py                                  # 仅本机 http://127.0.0.1:8790
-    python run.py --host 0.0.0.0                   # 内网访问，自动生成访问口令
-    python run.py --host 0.0.0.0 --password mypass # 内网访问，指定口令
-    python run.py --host 0.0.0.0 --no-auth         # 内网访问且不设口令（不推荐）
+    python run.py                       # 仅本机 http://127.0.0.1:8790
+    python run.py --host 0.0.0.0        # 局域网可访问
+    python run.py --host 0.0.0.0 --no-guest   # 强制注册/登录
     python run.py --port 9000 --no-browser
+
+认证只有账号一层：游客可不登录直接用（主机仅存内存），
+登录后解锁「保存主机 / 自定义指令 / 系统监控」并跨设备同步。
 
 如果当前环境没有安装 paramiko，会自动尝试从项目内 vendor/ 目录加载，
 vendor/ 下的依赖由 `python -m pip install --target vendor paramiko` 生成。
@@ -14,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import secrets
 import sys
 import threading
 import webbrowser
@@ -62,28 +63,6 @@ def _setup_import_paths() -> str:
 
 DEP_SOURCE = _setup_import_paths()
 
-TOKEN_FILE = os.path.join(DATA, "access_token.txt")
-
-
-def _load_or_make_token() -> str:
-    """复用上次生成的口令，避免每次重启都变。"""
-    try:
-        with open(TOKEN_FILE, encoding="utf-8") as fh:
-            saved = fh.read().strip()
-        if len(saved) >= 8:
-            return saved
-    except OSError:
-        pass
-    token = secrets.token_urlsafe(9)
-    os.makedirs(DATA, exist_ok=True)
-    with open(TOKEN_FILE, "w", encoding="utf-8") as fh:
-        fh.write(token)
-    try:
-        os.chmod(TOKEN_FILE, 0o600)
-    except OSError:
-        pass
-    return token
-
 
 def main():
     ap = argparse.ArgumentParser(
@@ -92,9 +71,6 @@ def main():
                     help="监听地址；局域网访问用 0.0.0.0")
     ap.add_argument("--port", type=int,
                     default=int(os.environ.get("SSHPILOT_PORT", "8790")))
-    ap.add_argument("--password", default=os.environ.get("SSHPILOT_PASSWORD", ""),
-                    help="访问口令（HTTP Basic，用户名任意）；不填且监听非回环时自动生成")
-    ap.add_argument("--no-auth", action="store_true", help="关闭访问认证（内网暴露时不推荐）")
     ap.add_argument("--no-guest", action="store_true",
                     help="关闭游客模式，强制注册或登录后才能使用")
     ap.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
@@ -108,20 +84,11 @@ def main():
         print("[依赖] 内置 vendor/ 用不了。请执行："
               "python -m pip install -r requirements.txt", flush=True)
 
-    loopback = args.host in ("127.0.0.1", "localhost", "::1")
-    token = ""
-    if not args.no_auth:
-        if args.password:
-            token = args.password
-        elif not loopback:
-            token = _load_or_make_token()
-
     if not args.no_browser:
-        suffix = f"/?token={token}" if token else "/"
         threading.Timer(1.4, lambda: webbrowser.open(
-            f"http://{web_host(args.host)}:{args.port}{suffix}")).start()
+            f"http://{web_host(args.host)}:{args.port}/")).start()
 
-    serve(args.host, args.port, token, allow_guest=not args.no_guest)
+    serve(args.host, args.port, allow_guest=not args.no_guest)
 
 
 def web_host(bind_host: str) -> str:

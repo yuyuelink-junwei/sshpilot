@@ -203,27 +203,19 @@ class WS:
 
 
 def main():
-    print(f"目标: {BASE}   口令: {'已启用' if TOKEN else '未启用'}\n")
+    print(f"目标: {BASE}\n")
 
     global SESSION_COOKIE
-    SESSION_COOKIE = http_login(BASE, TOKEN)
+    SESSION_COOKIE = http_login(BASE)
 
-    # ---- 访问认证
-    if TOKEN:
-        st, d, _ = req("GET", "/api/state", auth=False)
-        check("无凭据返回 401", st == 401 and d.get("code") == "unauthorized", str(st))
-        st, d, _ = req("GET", f"/api/me?token={TOKEN}", auth=False)
-        check("?token= 通过 Basic 门", st == 200 and d.get("ok"), str(st))
-        r = urllib.request.Request(BASE + "/api/state")
-        try:
-            urllib.request.urlopen(r, timeout=8)
-            check("401 带 WWW-Authenticate", False, "未返回 401")
-        except urllib.error.HTTPError as e:
-            check("401 带 WWW-Authenticate",
-                  "Basic" in (e.headers.get("WWW-Authenticate") or ""),
-                  str(e.headers.get("WWW-Authenticate")))
-    else:
-        print("  --   未设置访问口令，跳过认证用例")
+    # ---- 认证：只有账号一层，未登录一律 401
+    st, d, _ = req("GET", "/api/state", auth=False)
+    check("未登录访问 /api/state 返回 401",
+          st == 401 and d.get("code") == "unauthorized", str(st))
+    st, d, _ = req("GET", "/api/me", auth=False)
+    check("未登录 /api/me 返回 logged_in=false",
+          st == 200 and d.get("user", {}).get("logged_in") is False, str(st))
+    check("登录后拿到会话", bool(SESSION_COOKIE), SESSION_COOKIE[:40])
 
     # ---- 基础
     st, d, _ = req("GET", "/api/state")

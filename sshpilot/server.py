@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """SSHPilot HTTP + WebSocket 服务（标准库 http.server，无 Web 框架依赖）。
 
-认证分两层：
-1. 部署层 HTTP Basic（可选，`--password` 开启）—— 挡在网络入口，防止整站被裸访问
-2. 应用层账号（必定开启）—— 每个账号只看得到自己的主机、指令、审计与设置
+认证只有一层：账号（或游客会话）。
+* 游客：不登录就能用，主机信息只放在内存里，关掉就没了
+* 账号：主机、自定义指令、监控数据都持久化，跨设备同步
 
 启动:
-    python run.py                                   # http://127.0.0.1:8790
-    python run.py --host 0.0.0.0 --password 口令     # 内网访问（额外加一层 Basic）
+    python run.py                              # http://127.0.0.1:8790
+    python run.py --host 0.0.0.0               # 内网访问
+    python run.py --host 0.0.0.0 --no-guest    # 强制登录
 """
 from __future__ import annotations
 
@@ -37,7 +38,6 @@ DB_PATH = os.path.join(DATA_DIR, "sshpilot.db")
 
 MAX_JSON = 1 << 20
 MAX_UPLOAD = 128 * 1024 * 1024
-REALM = "SSHPilot"
 COOKIE_NAME = "sp_session"
 
 SETTING_DEFAULTS = {
@@ -51,6 +51,15 @@ SETTING_DEFAULTS = {
 
 # 是否允许「不登录直接用」。可用 --no-guest 关闭。
 GUEST_ENABLED = True
+
+# 游客能用什么。主机在游客态只放内存（可临时连），自定义指令与监控要登录。
+GUEST_PERMS = {
+    "terminal": True,        # 交互终端 / 一次性执行
+    "files": True,           # SFTP 浏览与传输
+    "hosts": True,           # 但仅内存，不落库
+    "presets_custom": False, # 新增/修改自定义指令
+    "monitor": False,        # 资源监控
+}
 
 
 class ApiError(Exception):
@@ -91,7 +100,9 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     store: Store = None      # type: ignore[assignment]
     pool: sshpool.SessionPool = None   # type: ignore[assignment]
-    auth_token: str = ""      # 部署层 Basic 口令（空表示不启用）
+    # 游客的临时主机：token -> {hid: host dict}。只存内存，不落库，退出即清。
+    guest_hosts: dict[str, dict[str, dict]] = {}
+    guest_lock = threading.Lock()
 
     # ------------------------------------------------------------ 基础
     def log_message(self, fmt, *args):
@@ -184,8 +195,7 @@ class Handler(BaseHTTPRequestHandler):
             # 先把请求体读干净，否则长连接下残留字节会让下一个请求变成 501
             if method in ("POST", "PUT", "PATCH", "DELETE"):
                 self._body()
-            if not self.check_basic():
-                return
+            # 只有一层认证：账号（或游客会话）。不再有额外的访问口令。
             self.user = self.load_user()
             if path == "/ws/term":
                 return self.ws_term()
@@ -202,54 +212,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.error(ApiError("服务器内部错误", 500, "internal"))
             except Exception:
                 pass
-
-    # ------------------------------------------------------------ 部署层 Basic
-    def _basic_ok(self) -> bool:
-        token = self.auth_token
-        if not token:
-            return True
-        given = ""
-        raw = self.headers.get("Authorization") or ""
-        if raw.lower().startswith("basic "):
-            try:
-                decoded = base64.b64decode(raw[6:].strip()).decode("utf-8", "replace")
-            except Exception:
-                decoded = ""
-            if ":" in decoded:
-                given = decoded.split(":", 1)[1]
-        if not given and self.query.get("token"):
-            given = self.query["token"]
-        if given and hmac.compare_digest(given, token):
-            self._pending_cookie = f"sp_auth={self._basic_cookie()}; Path=/; HttpOnly; SameSite=Strict"
-            return True
-        return self._basic_cookie_ok()
-
-    def _basic_cookie(self) -> str:
-        return hashlib.sha256(("sshpilot-cookie:" + self.auth_token).encode()).hexdigest()[:32]
-
-    def _basic_cookie_ok(self) -> bool:
-        if not self.auth_token:
-            return False
-        jar = self._cookies()
-        given = jar.get("sp_auth", "")
-        return bool(given) and hmac.compare_digest(given, self._basic_cookie())
-
-    def check_basic(self) -> bool:
-        if self._basic_ok():
-            return True
-        body = json.dumps({"ok": False, "error": "需要访问口令", "code": "unauthorized"},
-                          ensure_ascii=False).encode("utf-8")
-        try:
-            self.send_response(401)
-            self.send_header("WWW-Authenticate", f'Basic realm="{REALM}", charset="UTF-8"')
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
-        except OSError:
-            pass
-        return False
 
     # ------------------------------------------------------------ 会话
     def _cookies(self) -> dict:
@@ -340,8 +302,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_logout(self):
         jar = self._cookies()
-        if jar.get(COOKIE_NAME):
-            self.store.drop_session(jar[COOKIE_NAME])
+        token = jar.get(COOKIE_NAME)
+        if token:
+            self.store.drop_session(token)
+            # 游客的临时主机随会话一起清掉，避免凭据残留在内存里
+            self._drop_guest_hosts(token)
         self.json({"ok": True}, 200, [("Set-Cookie", self._drop_cookie())])
 
     def api_me(self):
@@ -384,23 +349,111 @@ class Handler(BaseHTTPRequestHandler):
             "crypto": crypto.backend_name(DATA_DIR),
             "builtin_presets": len(presets.PRESETS),
             "guest_enabled": GUEST_ENABLED,
+            "guest_perms": GUEST_PERMS if self.user and self.user["role"] == "guest" else None,
         }
+
+    # ---- 游客权限与临时主机
+    def _is_guest(self) -> bool:
+        return bool(self.user and self.user["role"] == "guest")
+
+    def _require_member(self, feature: str, label: str):
+        """游客不能用的功能：直接 403，并告诉前端该引导去登录。"""
+        if not self._is_guest():
+            return
+        if GUEST_PERMS.get(feature):
+            return
+        raise ApiError(f"「{label}」需要登录后使用，注册账号即可同步保存", 403, "need_login")
+
+    def _guest_key(self) -> str:
+        return self._cookies().get(COOKIE_NAME, "")
+
+    def _guest_list(self) -> list[dict]:
+        key = self._guest_key()
+        with self.guest_lock:
+            return list(Handler.guest_hosts.get(key, {}).values())
+
+    def _guest_save(self, data: dict, hid: str | None) -> dict:
+        """游客的主机只放内存：用明文凭据（本来就不落库），退出即消失。"""
+        host = (data.get("host") or "").strip()
+        username = (data.get("username") or "").strip()
+        if not host or not username:
+            raise ValueError("主机地址与用户名必填")
+        try:
+            port = int(data.get("port") or 22)
+        except (TypeError, ValueError):
+            raise ValueError("端口必须是数字")
+        if not 1 <= port <= 65535:
+            raise ValueError("端口需在 1-65535 之间")
+        auth = data.get("auth") or "password"
+        if auth not in ("password", "key"):
+            raise ValueError("认证方式只能是 password / key")
+        key = self._guest_key()
+        with self.guest_lock:
+            bucket = Handler.guest_hosts.setdefault(key, {})
+            cur = bucket.get(hid) if hid else None
+            secret = data.get("secret")
+            if secret is None:
+                secret = cur["_secret"] if cur else ""
+            passphrase = data.get("passphrase")
+            if passphrase is None:
+                passphrase = cur["_passphrase"] if cur else ""
+            if data.get("clear_secret"):
+                secret = ""
+                passphrase = ""
+            new_id = hid or f"t{int(time.time() * 1000):x}{len(bucket)}"
+            bucket[new_id] = {
+                "id": new_id,
+                "name": (data.get("name") or "").strip() or f"{username}@{host}",
+                "host": host, "port": port, "username": username, "auth": auth,
+                "key_path": data.get("key_path") or "",
+                "group": data.get("group") or "临时",
+                "color": data.get("color") or "",
+                "note": data.get("note") or "",
+                "has_secret": bool(secret), "has_passphrase": bool(passphrase),
+                "created_at": int(time.time()), "last_used_at": int(time.time()),
+                "ephemeral": True,
+                "_secret": secret, "_passphrase": passphrase,
+            }
+            return {k: v for k, v in bucket[new_id].items() if not k.startswith("_")}
+
+    def _guest_get(self, hid) -> dict | None:
+        key = self._guest_key()
+        with self.guest_lock:
+            h = Handler.guest_hosts.get(key, {}).get(str(hid))
+            return dict(h) if h else None
+
+    def _guest_delete(self, hid) -> bool:
+        key = self._guest_key()
+        with self.guest_lock:
+            bucket = Handler.guest_hosts.get(key)
+            if not bucket or str(hid) not in bucket:
+                return False
+            bucket.pop(str(hid), None)
+            return True
+
+    @staticmethod
+    def _drop_guest_hosts(token: str):
+        with Handler.guest_lock:
+            Handler.guest_hosts.pop(token, None)
 
     # ---- 状态
     def api_state(self):
         user = self.require_user()
         uid = user["id"]
-        custom = self.store.list_custom_presets(uid)
+        guest = self._is_guest()
+        # 游客只能用内置指令，也看不到审计（这些东西要登录才有）
+        custom = [] if guest else self.store.list_custom_presets(uid)
         idx = presets.merge_index(custom)
+        hosts = self._guest_list() if guest else self.store.list_hosts(uid)
         self.json({
             "ok": True,
             "user": self.store.public_user(user),
-            "hosts": self.store.list_hosts(uid),
+            "hosts": hosts,
             "sessions": self.pool.describe(uid),
             "presets": idx,
             "settings": self._settings(),
             "engine": self._engine(),
-            "audit": self.store.list_audit(uid, 30),
+            "audit": [] if guest else self.store.list_audit(uid, 30),
         })
 
     # ---- 主机
@@ -408,6 +461,17 @@ class Handler(BaseHTTPRequestHandler):
         user = self.require_user()
         data = self.read_json()
         hid = data.get("id")
+
+        # 游客：主机只放内存，明文凭据不进数据库，退出即消失
+        if self._is_guest():
+            try:
+                host = self._guest_save(data, str(hid) if hid else None)
+            except ValueError as e:
+                raise ApiError(str(e), 422, "invalid")
+            self.json({"ok": True, "host": host, "ephemeral": True},
+                      200 if hid else 201)
+            return
+
         secret = data.get("secret")
         passphrase = data.get("passphrase")
         payload = {k: v for k, v in data.items() if k not in ("secret", "passphrase")}
@@ -434,26 +498,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_host_delete(self, hid: str):
         user = self.require_user()
-        host = self.store.get_host(user["id"], int(hid))
+        if self._is_guest():
+            if not self._guest_delete(hid):
+                raise ApiError("主机不存在", 404, "not_found")
+            self.json({"ok": True})
+            return
+        try:
+            hid_int = int(hid)
+        except (TypeError, ValueError):
+            raise ApiError("主机不存在", 404, "not_found")
+        host = self.store.get_host(user["id"], hid_int)
         if host is None:
             raise ApiError("主机不存在", 404, "not_found")
-        self.store.delete_host(user["id"], int(hid))
-        self.store.add_audit(user["id"], int(hid), host["host"], "host-delete", host["name"])
+        self.store.delete_host(user["id"], hid_int)
+        self.store.add_audit(user["id"], hid_int, host["host"], "host-delete", host["name"])
         self.json({"ok": True})
 
     def api_host_test(self, hid: str):
         user = self.require_user()
-        host = self.store.get_host(user["id"], int(hid))
-        if host is None:
-            raise ApiError("主机不存在", 404, "not_found")
-        secret = self.store.get_host_secret(user["id"], host["id"])
+        host = self._need_host(hid)
+        secret = self._secret_for(user, host)
         t0 = time.time()
         try:
             info = sshpool.probe(host, secret)
         except sshpool.SessionError as e:
-            self.store.add_audit(user["id"], host["id"], host["host"], "test", str(e), ok=False)
+            self.store.add_audit(user["id"], host.get("id"), host["host"], "test",
+                                 str(e), ok=False)
             raise ApiError(str(e), 502, "ssh_error")
-        self.store.add_audit(user["id"], host["id"], host["host"], "test",
+        self.store.add_audit(user["id"], host.get("id"), host["host"], "test",
                              f"{info['banner']} {round(time.time() - t0, 2)}s")
         self.json({"ok": True, "banner": info["banner"],
                    "elapsed": round(time.time() - t0, 2)})
@@ -525,6 +597,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_custom_save(self):
         user = self.require_user()
+        self._require_member("presets_custom", "保存自定义指令")
         data = self.read_json()
         pid = data.get("id")
         try:
@@ -544,6 +617,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_custom_delete(self, pid: str):
         user = self.require_user()
+        self._require_member("presets_custom", "删除自定义指令")
         row = self.store.get_custom_preset(user["id"], int(pid))
         if row is None:
             raise ApiError("指令不存在", 404, "not_found")
@@ -574,6 +648,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---- 资源监控
     def api_metrics(self):
         user = self.require_user()
+        self._require_member("monitor", "系统监控")
         host = self._need_host(self.query.get("host_id"))
         try:
             data = metrics.collect(self.pool, user["id"], host)
@@ -689,15 +764,29 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------ 工具
     def _need_host(self, hid) -> dict:
+        """按 id 取主机：正式账号查库，游客查内存里的临时主机。"""
         user = self.require_user()
+        if self._is_guest():
+            host = self._guest_get(hid)
+            if host is None:
+                raise ApiError("主机不存在（游客的临时主机在退出后会被清空）",
+                               404, "not_found")
+            return host
         try:
-            hid = int(hid or 0)
+            hid_int = int(hid or 0)
         except (TypeError, ValueError):
             raise ApiError("host_id 无效", 422, "invalid")
-        host = self.store.get_host(user["id"], hid)
+        host = self.store.get_host(user["id"], hid_int)
         if host is None:
             raise ApiError("主机不存在", 404, "not_found")
         return host
+
+    def _secret_for(self, user, host: dict) -> dict:
+        """游客的临时主机把明文凭据放在 host['_secret'] 里，不走数据库解密。"""
+        if host.get("_secret") is not None or host.get("_passphrase") is not None:
+            return {"secret": host.get("_secret") or "",
+                    "passphrase": host.get("_passphrase") or ""}
+        return self.store.get_host_secret(user["id"], host["id"])
 
     def _read_only(self) -> bool:
         if self.user is None:
@@ -869,42 +958,32 @@ def build_server(host: str = "127.0.0.1", port: int = 8790,
     seed = store.seed()
     Handler.store = store
     Handler.pool = sshpool.SessionPool(store)
-    Handler.auth_token = token or ""
     Handler._seed = seed  # type: ignore[attr-defined]
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
     return httpd
 
 
-def serve(host: str = "127.0.0.1", port: int = 8790, token: str = "",
-          allow_guest: bool = True):
-    httpd = build_server(host, port, token, allow_guest)
+def serve(host: str = "127.0.0.1", port: int = 8790, allow_guest: bool = True):
+    httpd = build_server(host, port, allow_guest)
     total = len(presets.PRESETS)
     loopback = host in ("127.0.0.1", "localhost", "::1")
-    suffix = f"/?token={token}" if token else "/"
     seed = getattr(Handler, "_seed", {}) or {}
 
     print(f"SSHPilot 已启动，监听 {host}:{port}")
     if loopback:
-        print(f"  本机访问: http://127.0.0.1:{port}{suffix}")
+        print(f"  本机访问: http://127.0.0.1:{port}")
     else:
         for ip in lan_addresses():
-            print(f"  局域网  : http://{ip}:{port}{suffix}")
-        print(f"  本机访问: http://127.0.0.1:{port}{suffix}")
-    print(f"  快捷指令: {len(presets.GROUPS)} 组 / {total} 条（可自行新增）")
+            print(f"  局域网  : http://{ip}:{port}")
+        print(f"  本机访问: http://127.0.0.1:{port}")
+    print(f"  快捷指令: {len(presets.GROUPS)} 组 / {total} 条内置（登录后可加自己的）")
     print(f"  数据库  : {DB_PATH}")
     print(f"  凭据加密: {crypto.backend_name(DATA_DIR)}"
           f"{'' if sshpool.PARAMIKO_OK else '   [警告] 缺少 paramiko，SSH 功能不可用'}")
-    if token:
-        print(f"  访问口令: {token}    （HTTP Basic，用户名随意填，密码填这个）")
-    elif loopback:
-        print("  访问口令: 未开启（仅本机可访问）")
-    else:
-        print("  [警告] 监听了非回环地址但未设置访问口令 —— 同一网络内任何人都能")
-        print("         看到登录页。请加 --password 再加一层。")
     if seed.get("created"):
         print(f"  初始账号: {DEFAULT_USER} / {DEFAULT_PASSWORD}   ← 请登录后立即改密码")
-    print("  游客模式: " + ("已开启（可不注册直接用，数据按浏览器隔离）"
+    print("  游客模式: " + ("已开启（不登录即可用；主机只存内存，自定义指令与监控需登录）"
                             if GUEST_ENABLED else "已关闭（必须先注册/登录）"))
     if not loopback:
         print("  提示: 内网设备打不开时，用管理员 PowerShell 放行端口：")

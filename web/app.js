@@ -1176,12 +1176,41 @@ async function loadState() {
   $("#auth").classList.add("hidden");
 }
 
-/** 游客态显示顶部提示条；正式账号隐藏。 */
+/** 游客态显示顶部提示条，并把需要登录的功能置灰/拦截。 */
 function updateGuestBar() {
-  const bar = $("#guestBar");
-  if (!bar) return;
   const isGuest = !!(state.user && state.user.role === "guest");
-  bar.classList.toggle("hidden", !isGuest || bar.dataset.dismissed === "1");
+  const bar = $("#guestBar");
+  if (bar) bar.classList.toggle("hidden", !isGuest || bar.dataset.dismissed === "1");
+
+  // 新增自定义指令按钮：游客点了引导去登录
+  const btnNew = $("#btnNewPreset");
+  if (btnNew) {
+    btnNew.classList.toggle("locked", isGuest);
+    btnNew.title = isGuest ? "登录后可保存自定义指令" : "新增自定义指令";
+  }
+  // 监控页签：游客看到说明而不是数据
+  const monTab = $$(".panel-tabs button").find((b) => b.dataset.panel === "monitor");
+  if (monTab) monTab.classList.toggle("locked", isGuest);
+  if (isGuest && $("#panelMonitor") && !$("#panelMonitor").classList.contains("hidden")) {
+    renderMonitorLocked();
+  }
+}
+
+/** 监控页在游客态显示的引导。 */
+function renderMonitorLocked() {
+  const body = $("#monBody");
+  if (!body) return;
+  stopMonitor();
+  body.innerHTML = `
+    <div class="lock-box">
+      <div class="lock-icon">🔒</div>
+      <b>系统监控需要登录</b>
+      <p>CPU、内存、网络、磁盘等实时数据属于高级功能，
+         注册账号后即可查看，同时解锁「保存主机」和「自定义指令同步」。</p>
+      <button id="monGoLogin" class="primary">注册 / 登录</button>
+    </div>`;
+  const btn = $("#monGoLogin");
+  if (btn) btn.addEventListener("click", () => showAuth("注册或登录后即可查看系统监控"));
 }
 
 /* ---------------- 登录 / 注册 ---------------- */
@@ -1345,8 +1374,8 @@ async function changePassword() {
    支持把常用「主机 + 指令」组合存成书签，或在工单里直接贴链接。 */
 function applyDeepLink() {
   const q = new URLSearchParams(location.search);
-  const hostId = Number(q.get("host") || 0);
-  if (hostId && state.hosts.some((h) => h.id === hostId)) {
+  const hostId = q.get("host") || "";
+  if (hostId && state.hosts.some((h) => String(h.id) === String(hostId))) {
     selectHost(hostId, true);
     if (q.get("term") === "1") openTerminal(hostId);
   }
@@ -1385,7 +1414,10 @@ function renderHosts() {
   ul.innerHTML = "";
   $("#hostCount").textContent = state.hosts.length;
   if (!state.hosts.length) {
-    ul.innerHTML = `<li class="muted" style="padding:8px">还没有主机，点右上角 ＋ 添加</li>`;
+    const tip = state.user && state.user.role === "guest"
+      ? "还没有主机，点右上角 ＋ 添加（游客的主机只存本次会话）"
+      : "还没有主机，点右上角 ＋ 添加";
+    ul.innerHTML = `<li class="muted" style="padding:8px">${esc(tip)}</li>`;
     return;
   }
   const groups = {};
@@ -1398,10 +1430,11 @@ function renderHosts() {
     for (const h of list) {
       const li = document.createElement("li");
       li.dataset.id = h.id;
-      if (h.id === state.activeHostId) li.classList.add("active");
+      if (String(h.id) === String(state.activeHostId)) li.classList.add("active");
+      const badge = h.ephemeral ? `<span class="tmp-badge">临时</span>` : "";
       li.innerHTML = `
         <span class="dot" style="background:${h.color || "#5f7391"}"></span>
-        <span class="meta"><b>${esc(h.name)}</b>
+        <span class="meta"><b>${esc(h.name)}${badge}</b>
           <small>${esc(h.username)}@${esc(h.host)}:${h.port}</small></span>
         <span class="acts">
           <button data-act="test" title="测试连接">⚡</button>
@@ -1422,20 +1455,22 @@ function renderHosts() {
 }
 
 function selectHost(id, silent = false) {
-  const changed = state.activeHostId !== id;
+  const changed = String(state.activeHostId) !== String(id);
   state.activeHostId = id;
-  $$("#hostList li").forEach((li) => li.classList.toggle("active", Number(li.dataset.id) === id));
-  const h = state.hosts.find((x) => x.id === id);
+  $$("#hostList li").forEach((li) =>
+    li.classList.toggle("active", li.dataset.id != null && li.dataset.id === String(id)));
+  const h = state.hosts.find((x) => String(x.id) === String(id));
   if (h) {
     $("#connTarget").textContent = `${h.username}@${h.host}:${h.port}`;
-    if (state.files.hostId !== id) {
+    if (String(state.files.hostId) !== String(id)) {
       state.files = { hostId: id, path: ".", items: [], parent: "." };
       refreshFiles();
     }
   }
   // 切换主机时，如果正停在监控页就重新采集，否则会显示上一台的数据
   if (changed && $("#panelMonitor") && !$("#panelMonitor").classList.contains("hidden")) {
-    startMonitor();
+    if (state.user && state.user.role === "guest") renderMonitorLocked();
+    else startMonitor();
   }
   if (!silent) renderDetail();
 }
@@ -1576,7 +1611,7 @@ function syncMobileBar() {
 }
 
 function openTerminal(hostId) {
-  const host = state.hosts.find((h) => h.id === hostId);
+  const host = state.hosts.find((h) => String(h.id) === String(hostId));
   if (!host) return;
   const existing = [...state.tabs.entries()].find(([, t]) => t.hostId === hostId);
   if (existing) { activateTab(existing[0]); return; }
@@ -1816,14 +1851,18 @@ function selectPanelTab(name) {
   $("#panelMonitor").classList.toggle("hidden", name !== "monitor");
   if (name === "files") refreshFiles();
   if (name === "monitor") {
-    startMonitor();
+    if (state.user && state.user.role === "guest") {
+      renderMonitorLocked();      // 游客：显示需要登录的说明
+    } else {
+      startMonitor();
+    }
   } else {
     stopMonitor();
   }
 }
 
 function renderDetail() {
-  const host = state.hosts.find((h) => h.id === state.activeHostId);
+  const host = state.hosts.find((h) => String(h.id) === String(state.activeHostId));
   const box = $("#presetDetail");
   const p = state.activePreset;
   if (!p) {
@@ -1908,7 +1947,7 @@ function updatePreview(p) {
 }
 
 async function runPreset(p, toTerminal) {
-  const host = state.hosts.find((h) => h.id === state.activeHostId);
+  const host = state.hosts.find((h) => String(h.id) === String(state.activeHostId));
   if (!host) { toast("先选择一台主机", true); return; }
   const cmd = renderLocal(p, state.presetValues);
 
@@ -2212,6 +2251,10 @@ function bindUI() {
   /* ---- 自定义指令 ---- */
   $("#btnNewPreset").addEventListener("click", () => {
     if (!state.user) { showAuth(); return; }
+    if (state.user.role === "guest") {
+      showAuth("游客可以随意使用内置指令；注册账号后可保存自己的指令并跨设备同步");
+      return;
+    }
     openPresetEditor();
   });
   $("#presetCancel").addEventListener("click", () => $("#modalPreset").classList.add("hidden"));
@@ -2526,7 +2569,7 @@ function startMonitor() {
     $("#monBody").innerHTML = `<div class="empty">选择主机后查看 CPU / 内存 / 网络 / 磁盘</div>`;
     return;
   }
-  const host = state.hosts.find((h) => h.id === hid);
+  const host = state.hosts.find((h) => String(h.id) === String(hid));
   $("#monTarget").textContent = host
     ? `${host.name} · ${host.username}@${host.host}`
     : "未知主机";
