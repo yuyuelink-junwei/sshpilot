@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>SSHPilot · Web SSH 控制台</title>
+<link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+<div id="app">
+
+  <!-- 左栏：主机 + 会话 -->
+  <aside class="side">
+    <header class="brand">
+      <span class="logo">◈</span>
+      <div>
+        <b>SSHPilot</b>
+        <small id="engineHint">连接中…</small>
+      </div>
+      <button id="btnNewHost" class="icon" title="新增主机">＋</button>
+    </header>
+
+    <div class="side-scroll">
+      <section class="side-block">
+        <h3>主机 <span id="hostCount" class="pill">0</span></h3>
+        <ul id="hostList" class="host-list"></ul>
+      </section>
+
+      <section class="side-block">
+        <h3>活动会话 <span id="sessCount" class="pill">0</span></h3>
+        <ul id="sessionList" class="host-list small"></ul>
+      </section>
+    </div>
+
+    <footer class="side-foot">
+      <button id="btnAudit" class="ghost">审计日志</button>
+      <button id="btnSettings" class="ghost">设置</button>
+    </footer>
+  </aside>
+
+  <!-- 中栏：终端 -->
+  <main class="main">
+    <!-- 移动端顶栏（桌面隐藏） -->
+    <header class="mobar">
+      <button id="mBtnHosts" class="mobtn" title="主机列表">☰</button>
+      <div class="motitle">
+        <b id="moName">SSHPilot</b>
+        <small id="moTarget">未连接</small>
+      </div>
+      <button id="mBtnCmds" class="mobtn" title="快捷指令">⌘</button>
+      <button id="mBtnPanel" class="mobtn" title="执行 / 文件">▤</button>
+    </header>
+    <div class="tabs" id="tabs"></div>
+    <div class="term-wrap">
+      <!-- 会话终端由 JS 动态创建并挂到 #termHost 下 -->
+      <div id="termHost" class="term-host"></div>
+      <div class="term-status">
+        <span id="connState" class="state idle">未连接</span>
+        <span id="connTarget" class="muted">从左侧选择主机</span>
+        <span class="grow"></span>
+        <span id="termSize" class="muted">—</span>
+      </div>
+    </div>
+    <div class="preset-bar">
+      <input id="presetSearch" placeholder="搜索快捷指令：sing-box / docker / sftp / smb / 端口 / 日志…" />
+      <select id="presetGroup"></select>
+      <select id="presetOs">
+        <option value="">全部平台</option>
+        <option value="linux">Linux</option>
+        <option value="windows">Windows</option>
+      </select>
+    </div>
+    <div id="presetList" class="preset-list"></div>
+
+    <!-- 移动端按键条：虚拟键盘上打不出的控制键 -->
+    <div class="keybar" id="keybar">
+      <button data-key="esc">Esc</button>
+      <button data-key="tab">Tab</button>
+      <button data-key="ctrlc">^C</button>
+      <button data-key="ctrl" class="toggle">Ctrl</button>
+      <button data-key="left">←</button>
+      <button data-key="up">↑</button>
+      <button data-key="down">↓</button>
+      <button data-key="right">→</button>
+      <button data-key="enter">⏎</button>
+      <button data-key="kb" class="toggle">⌨</button>
+    </div>
+  </main>
+
+  <!-- 右栏：参数 / 文件 -->
+  <aside class="panel">
+    <nav class="panel-tabs">
+      <button class="active" data-panel="run">执行</button>
+      <button data-panel="files">文件</button>
+    </nav>
+
+    <section class="panel-body" id="panelRun">
+      <div id="presetDetail" class="empty">选择一条快捷指令</div>
+    </section>
+
+    <section class="panel-body hidden" id="panelFiles">
+      <div class="file-toolbar">
+        <button id="btnUp" class="ghost">↑ 上级</button>
+        <button id="btnRefresh" class="ghost">刷新</button>
+        <button id="btnMkdir" class="ghost">新建目录</button>
+        <input id="uploadInput" type="file" multiple hidden />
+        <button id="btnUpload" class="ghost">上传</button>
+      </div>
+      <div id="filePath" class="file-path">/</div>
+      <div id="fileList" class="file-list"></div>
+    </section>
+  </aside>
+</div>
+
+<!-- 主机编辑弹窗 -->
+<div id="modalHost" class="modal hidden">
+  <div class="modal-card">
+    <h2 id="hostModalTitle">新增主机</h2>
+    <div class="grid2">
+      <label>名称<input id="hName" placeholder="留空自动生成" /></label>
+      <label>分组<input id="hGroup" placeholder="default" value="default" /></label>
+      <label class="wide">地址<input id="hHost" placeholder="10.0.0.10 或 example.com" /></label>
+      <label>端口<input id="hPort" type="number" value="22" min="1" max="65535" /></label>
+      <label>用户名<input id="hUser" placeholder="root" /></label>
+      <label>认证
+        <select id="hAuth">
+          <option value="password">密码</option>
+          <option value="key">私钥</option>
+        </select>
+      </label>
+      <label id="lblKeyPath">私钥路径<input id="hKeyPath" placeholder="~/.ssh/id_ed25519" /></label>
+      <label id="lblSecret" class="wide">密码 / 私钥内容<textarea id="hSecret" rows="3" placeholder="留空表示不修改已保存的凭据"></textarea></label>
+      <label id="lblPass" class="wide">私钥 passphrase<input id="hPass" type="password" placeholder="可留空" /></label>
+      <label class="wide">备注<input id="hNote" placeholder="可选" /></label>
+    </div>
+    <div class="modal-actions">
+      <button id="hostCancel" class="ghost">取消</button>
+      <button id="hostSave" class="primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 通用弹窗：审计 / 设置 -->
+<div id="modalInfo" class="modal hidden">
+  <div class="modal-card wide-card">
+    <h2 id="infoTitle">信息</h2>
+    <div id="infoBody" class="info-body"></div>
+    <div class="modal-actions">
+      <button id="infoClose" class="ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<div id="drawerMask" class="drawer-mask hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,35 @@
+# SSHPilot 一键起服务
+#
+#   docker compose up -d          启动
+#   docker compose logs -f        看日志（首次启动会打印自动生成的口令）
+#   docker compose down           停止
+#
+# 访问：http://服务器IP:8081
+
+services:
+  sshpilot:
+    build: .
+    image: sshpilot:latest
+    container_name: sshpilot
+    restart: unless-stopped
+    ports:
+      # 只监听本机时改成 "127.0.0.1:8081:8081"，再通过反代暴露
+      - "8081:8081"
+    environment:
+      # 访问口令（HTTP Basic，用户名任意）。留空会自动生成并打印到日志。
+      - SSHPILOT_PASSWORD=${SSHPILOT_PASSWORD:-}
+      - SSHPILOT_HOST=0.0.0.0
+      - SSHPILOT_PORT=8081
+      - TZ=Asia/Shanghai
+    volumes:
+      # 数据库、凭据加密密钥、口令都在这，必须持久化
+      - sshpilot-data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8081/', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  sshpilot-data:

@@ -1,0 +1,13 @@
+**/__pycache__
+**/*.pyc
+vendor/
+data/
+tests/sandbox/
+.git/
+.gitignore
+*.md
+!README.md
+open-firewall.ps1
+放行防火墙.bat
+start.bat
+.tests

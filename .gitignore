@@ -1,0 +1,54 @@
+# ---------------- 运行时数据（含敏感信息，绝不能提交） ----------------
+data/
+!data/.gitkeep
+
+# 凭据加密密钥、访问口令、SQLite 数据库
+*.key
+access_token.txt
+*.db
+*.db-shm
+*.db-wal
+
+# ---------------- Python ----------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+develop-eggs/
+eggs/
+.eggs/
+*.egg-info/
+.installed.cfg
+*.egg
+venv/
+.venv/
+env/
+ENV/
+
+# ---------------- 本地依赖目录 ----------------
+# vendor/ 是 paramiko 的离线副本（16MB），用 requirements.txt 安装即可
+vendor/
+
+# ---------------- 测试产物 ----------------
+.pytest_cache/
+.coverage
+htmlcov/
+tests/sandbox/
+
+# ---------------- 日志与临时文件 ----------------
+*.log
+*.err
+data/*.png
+data/*.html
+
+# ---------------- 编辑器 / 系统 ----------------
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
