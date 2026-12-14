@@ -1081,6 +1081,7 @@ function isMobileLayout() {
 
 const state = {
   user: null,
+  guestEnabled: true,
   hosts: [],
   presets: { groups: [], total: 0 },
   settings: {},
@@ -1110,16 +1111,44 @@ window.addEventListener("unhandledrejection", (e) => {
 async function boot() {
   try {
     const me = await api("/api/me");
-    if (!me.user || !me.user.logged_in) {
-      showAuth();
+    if (me.user && me.user.logged_in) {
+      state.user = me.user;
+      state.guestEnabled = !!(me.engine && me.engine.guest_enabled);
+      await loadState();
       return;
     }
-    state.user = me.user;
-    await loadState();
+    state.guestEnabled = !!(me.engine && me.engine.guest_enabled);
+    state.settings = me.settings || {};
+    // 没登录但允许游客：自动进一个匿名身份，不走登录页，零门槛直接用
+    if (state.guestEnabled) {
+      try {
+        await api("/api/guest", { method: "POST", body: "{}" });
+        await loadState();
+        return;
+      } catch (e) {
+        // 游客被关闭或创建失败，退回登录页
+        showAuth(e.message);
+        return;
+      }
+    }
+    showAuth();
   } catch (e) {
-    // /api/me 本身 401 时 api() 已切到登录页，这里只处理网络错误
     if (!/登录/.test(e.message)) toast(e.message, true);
     showAuth(e.message);
+  }
+}
+
+/** 手动进入游客模式（登录页上的「不登录，先直接用」）。 */
+async function enterGuest() {
+  const btn = $("#btnGuest");
+  if (btn) { btn.disabled = true; btn.textContent = "正在进入…"; }
+  try {
+    await api("/api/guest", { method: "POST", body: "{}" });
+    await loadState();
+  } catch (e) {
+    setAuthMsg(e.message, "err");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "不登录，先直接用"; }
   }
 }
 
@@ -1141,9 +1170,18 @@ async function loadState() {
   renderPresets();
   renderSessions();
   applySettings();
+  updateGuestBar();
   if (state.hosts.length) selectHost(state.hosts[0].id, true);
   applyDeepLink();
   $("#auth").classList.add("hidden");
+}
+
+/** 游客态显示顶部提示条；正式账号隐藏。 */
+function updateGuestBar() {
+  const bar = $("#guestBar");
+  if (!bar) return;
+  const isGuest = !!(state.user && state.user.role === "guest");
+  bar.classList.toggle("hidden", !isGuest || bar.dataset.dismissed === "1");
 }
 
 /* ---------------- 登录 / 注册 ---------------- */
@@ -1165,6 +1203,15 @@ function showAuth(msg = "") {
   renderHosts();
   renderSessions();
   renderUser();
+  // 游客提示条只在主界面出现，回登录页时收起（并清掉「已关闭」记忆）
+  const bar = $("#guestBar");
+  if (bar) {
+    bar.classList.add("hidden");
+    bar.dataset.dismissed = "";
+  }
+  // 游客模式关闭时不显示「不登录」按钮
+  const gb = $("#btnGuest");
+  if (gb) gb.classList.toggle("hidden", !state.guestEnabled);
   setTimeout(() => { const el = $("#authUser"); if (el) el.focus(); }, 60);
 }
 
@@ -1238,6 +1285,12 @@ function renderUser() {
     avatar.textContent = "?";
     return;
   }
+  if (u.role === "guest") {
+    name.textContent = "游客";
+    role.textContent = "未登录 · 数据仅存本浏览器";
+    avatar.textContent = "◔";
+    return;
+  }
   name.textContent = u.username;
   role.textContent = u.role === "admin" ? "管理员" : "普通账号";
   avatar.textContent = (u.username || "?").slice(0, 1);
@@ -1246,10 +1299,19 @@ function renderUser() {
 function openUserMenu() {
   const u = state.user;
   if (!u) return;
-  $("#muName").textContent = u.username;
-  $("#muRole").textContent = u.role === "admin" ? "管理员" : "普通账号";
+  const isGuest = u.role === "guest";
+  $("#muName").textContent = isGuest ? "游客（未登录）" : u.username;
+  $("#muRole").textContent = isGuest ? "访客"
+    : (u.role === "admin" ? "管理员" : "普通账号");
   $("#muHosts").textContent = state.hosts.length;
   $("#muPresets").textContent = (state.presets.custom_total ?? 0);
+
+  // 游客没有密码可改，引导去注册；正式账号照常显示改密表单
+  $("#muGuestBlock").classList.toggle("hidden", !isGuest);
+  $("#muPwBlock").classList.toggle("hidden", isGuest);
+  $("#btnChangePw").classList.toggle("hidden", isGuest);
+  $("#btnLogout").textContent = isGuest ? "退出游客模式" : "退出登录";
+
   $("#pwOld").value = "";
   $("#pwNew").value = "";
   $("#pwNew2").value = "";
@@ -2127,6 +2189,25 @@ function bindUI() {
   $("#userCancel").addEventListener("click", () => $("#modalUser").classList.add("hidden"));
   $("#btnLogout").addEventListener("click", doLogout);
   $("#btnChangePw").addEventListener("click", changePassword);
+
+  /* ---- 游客模式 ---- */
+  const btnGuest = $("#btnGuest");
+  if (btnGuest) btnGuest.addEventListener("click", enterGuest);
+  const gbLogin = $("#gbLogin");
+  if (gbLogin) gbLogin.addEventListener("click", () => {
+    showAuth("注册或登录后，数据可跨设备同步");
+  });
+  const gbClose = $("#gbClose");
+  if (gbClose) gbClose.addEventListener("click", () => {
+    const bar = $("#guestBar");
+    bar.dataset.dismissed = "1";
+    bar.classList.add("hidden");
+  });
+  const muGoLogin = $("#muGoLogin");
+  if (muGoLogin) muGoLogin.addEventListener("click", () => {
+    $("#modalUser").classList.add("hidden");
+    showAuth("注册或登录后，数据可跨设备同步");
+  });
 
   /* ---- 自定义指令 ---- */
   $("#btnNewPreset").addEventListener("click", () => {

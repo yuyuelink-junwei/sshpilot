@@ -248,6 +248,57 @@ class Store:
             raise PermissionError("账号已被停用")
         return row
 
+    # ---------------------------------------------------------- 游客账号
+    def create_guest(self) -> dict:
+        """建一个匿名账号：没有密码、只能靠会话 Cookie 访问，数据与其他账号隔离。
+
+        用途是「不想注册也能用」。同一浏览器靠 14 天有效的 Cookie 保持同一个身份，
+        所以游客存的主机、自定义指令在下次打开时还在。
+        """
+        name = "guest_" + secrets.token_hex(4)
+        uid = self.run(
+            "INSERT INTO users (username,pw_hash,role,created_at,last_login_at)"
+            " VALUES (?,?,?,?,?)",
+            (name, "", "guest", int(time.time()), int(time.time())))
+        return self.user_by_id(uid)
+
+    def count_guests(self) -> int:
+        row = self.one("SELECT COUNT(*) AS n FROM users WHERE role='guest'")
+        return row["n"] if row else 0
+
+    def delete_user(self, uid: int) -> bool:
+        """删账号及其名下所有数据（游客回收用）。"""
+        with self.lock:
+            row = self.conn.execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()
+            if row is None or row["role"] == "admin":
+                return False
+            for table in ("sessions", "hosts", "custom_presets", "audit", "user_kv"):
+                col = "user_id"
+                self.conn.execute(f"DELETE FROM {table} WHERE {col}=?", (uid,))
+            self.conn.execute("DELETE FROM users WHERE id=?", (uid,))
+            self.conn.commit()
+            return True
+
+    def cleanup_guests(self, keep_days: int = 7, max_guests: int = 300) -> int:
+        """回收长期不用的游客账号，避免数据库无限增长。"""
+        removed = 0
+        cutoff = int(time.time()) - keep_days * 86400
+        stale = self.all(
+            "SELECT id FROM users WHERE role='guest' AND created_at < ?", (cutoff,))
+        for r in stale:
+            if self.delete_user(r["id"]):
+                removed += 1
+        # 仍然太多就按最旧的删
+        extra = self.count_guests() - max_guests
+        if extra > 0:
+            olds = self.all(
+                "SELECT id FROM users WHERE role='guest' ORDER BY created_at ASC LIMIT ?",
+                (extra,))
+            for r in olds:
+                if self.delete_user(r["id"]):
+                    removed += 1
+        return removed
+
     def set_password(self, uid: int, old: str, new: str):
         row = self.user_by_id(uid)
         if row is None:

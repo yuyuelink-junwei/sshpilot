@@ -49,6 +49,9 @@ SETTING_DEFAULTS = {
     "monitor_interval": 3,
 }
 
+# 是否允许「不登录直接用」。可用 --no-guest 关闭。
+GUEST_ENABLED = True
+
 
 class ApiError(Exception):
     def __init__(self, message: str, status: int = 400, code: str = "bad_request"):
@@ -128,10 +131,9 @@ class Handler(BaseHTTPRequestHandler):
         self.json({"ok": False, "error": err.message, "code": err.code}, err.status)
 
     def read_json(self, limit: int = MAX_JSON) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > limit:
+        raw = self._body()
+        if len(raw) > limit:
             raise ApiError("请求体过大", 413, "too_large")
-        raw = self.rfile.read(length) if length else b"{}"
         if not raw.strip():
             return {}
         try:
@@ -141,6 +143,22 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             raise ApiError("请求体必须是 JSON 对象", 400, "bad_json")
         return data
+
+    def _body(self) -> bytes:
+        """确保请求体被完整读走。
+
+        HTTP/1.1 是长连接：handler 不读 body，残留的 `{}` 会被当作下一个请求的
+        请求行，导致后续请求莫名返回 501 Unsupported method。
+        所以统一在入口把 body 读成缓冲区，各个接口按需解析。
+        """
+        if not getattr(self, "_body_loaded", False):
+            length = int(self.headers.get("Content-Length") or 0)
+            hard_cap = MAX_UPLOAD + 1 << 20
+            if length > hard_cap:
+                raise ApiError("请求体过大", 413, "too_large")
+            self._body_raw = self.rfile.read(length) if length else b""
+            self._body_loaded = True
+        return self._body_raw
 
     # ------------------------------------------------------------ 入口
     def do_GET(self):
@@ -160,7 +178,12 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         self.query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         self._pending_cookie = ""
+        self._body_loaded = False
+        self._body_raw = b""
         try:
+            # 先把请求体读干净，否则长连接下残留字节会让下一个请求变成 501
+            if method in ("POST", "PUT", "PATCH", "DELETE"):
+                self._body()
             if not self.check_basic():
                 return
             self.user = self.load_user()
@@ -299,6 +322,22 @@ class Handler(BaseHTTPRequestHandler):
         self.json({"ok": True, "user": self.store.public_user(row)},
                   200, [("Set-Cookie", self._session_cookie(token))])
 
+    def api_guest(self):
+        """不注册也能用：发一个匿名账号 + 会话，数据照样保存，只是不绑密码。
+
+        同一浏览器靠 14 天有效的 sp_session 保持身份，所以下次打开还在。
+        想换设备同步时再注册/登录即可。
+        """
+        if not GUEST_ENABLED:
+            raise ApiError("已关闭游客模式，请注册或登录", 403, "guest_disabled")
+        self.store.cleanup_guests()
+        row = self.store.create_guest()
+        token = self.store.new_session(row["id"], self.client_ip(),
+                                       self.headers.get("User-Agent", ""))
+        self.json({"ok": True, "user": self.store.public_user(row),
+                   "message": "已进入游客模式，注册后可跨设备同步"},
+                  201, [("Set-Cookie", self._session_cookie(token))])
+
     def api_logout(self):
         jar = self._cookies()
         if jar.get(COOKIE_NAME):
@@ -312,6 +351,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_password(self):
         user = self.require_user()
+        if user["role"] == "guest":
+            raise ApiError("游客账号没有密码。注册一个账号即可设置密码并跨设备同步",
+                           403, "guest_no_password")
         data = self.read_json()
         try:
             self.store.set_password(user["id"], data.get("old") or "",
@@ -341,6 +383,7 @@ class Handler(BaseHTTPRequestHandler):
             "paramiko_version": getattr(getattr(sshpool, "paramiko", None), "__version__", ""),
             "crypto": crypto.backend_name(DATA_DIR),
             "builtin_presets": len(presets.PRESETS),
+            "guest_enabled": GUEST_ENABLED,
         }
 
     # ---- 状态
@@ -787,6 +830,7 @@ def _safe_filename(name: str) -> str:
 ROUTES = {
     "POST /api/register": Handler.api_register,
     "POST /api/login": Handler.api_login,
+    "POST /api/guest": Handler.api_guest,
     "POST /api/logout": Handler.api_logout,
     "GET /api/me": Handler.api_me,
     "POST /api/password": Handler.api_password,
@@ -818,7 +862,9 @@ REGEX_ROUTES = [
 
 
 def build_server(host: str = "127.0.0.1", port: int = 8790,
-                 token: str = "") -> ThreadingHTTPServer:
+                 token: str = "", allow_guest: bool = True) -> ThreadingHTTPServer:
+    global GUEST_ENABLED
+    GUEST_ENABLED = bool(allow_guest)
     store = Store(DB_PATH)
     seed = store.seed()
     Handler.store = store
@@ -830,8 +876,9 @@ def build_server(host: str = "127.0.0.1", port: int = 8790,
     return httpd
 
 
-def serve(host: str = "127.0.0.1", port: int = 8790, token: str = ""):
-    httpd = build_server(host, port, token)
+def serve(host: str = "127.0.0.1", port: int = 8790, token: str = "",
+          allow_guest: bool = True):
+    httpd = build_server(host, port, token, allow_guest)
     total = len(presets.PRESETS)
     loopback = host in ("127.0.0.1", "localhost", "::1")
     suffix = f"/?token={token}" if token else "/"
@@ -857,6 +904,8 @@ def serve(host: str = "127.0.0.1", port: int = 8790, token: str = ""):
         print("         看到登录页。请加 --password 再加一层。")
     if seed.get("created"):
         print(f"  初始账号: {DEFAULT_USER} / {DEFAULT_PASSWORD}   ← 请登录后立即改密码")
+    print("  游客模式: " + ("已开启（可不注册直接用，数据按浏览器隔离）"
+                            if GUEST_ENABLED else "已关闭（必须先注册/登录）"))
     if not loopback:
         print("  提示: 内网设备打不开时，用管理员 PowerShell 放行端口：")
         print(f"        .\\open-firewall.ps1 -Port {port}")

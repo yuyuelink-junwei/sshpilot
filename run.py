@@ -95,6 +95,8 @@ def main():
     ap.add_argument("--password", default=os.environ.get("SSHPILOT_PASSWORD", ""),
                     help="访问口令（HTTP Basic，用户名任意）；不填且监听非回环时自动生成")
     ap.add_argument("--no-auth", action="store_true", help="关闭访问认证（内网暴露时不推荐）")
+    ap.add_argument("--no-guest", action="store_true",
+                    help="关闭游客模式，强制注册或登录后才能使用")
     ap.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     args = ap.parse_args()
 
@@ -119,7 +121,7 @@ def main():
         threading.Timer(1.4, lambda: webbrowser.open(
             f"http://{web_host(args.host)}:{args.port}{suffix}")).start()
 
-    serve(args.host, args.port, token)
+    serve(args.host, args.port, token, allow_guest=not args.no_guest)
 
 
 def web_host(bind_host: str) -> str:

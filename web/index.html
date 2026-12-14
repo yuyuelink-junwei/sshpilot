@@ -57,6 +57,16 @@
       <button id="mBtnCmds" class="mobtn" title="快捷指令">⌘</button>
       <button id="mBtnPanel" class="mobtn" title="执行 / 文件">▤</button>
     </header>
+    <!-- 游客提示条：登录/注册后可跨设备同步 -->
+    <div class="guest-bar hidden" id="guestBar">
+      <span class="gb-icon">◔</span>
+      <span class="gb-text">
+        <b>游客模式</b> · 数据只保存在本浏览器对应会话
+      </span>
+      <span class="grow"></span>
+      <button id="gbLogin" class="gb-btn">注册 / 登录以同步</button>
+      <button id="gbClose" class="gb-close" title="收起">×</button>
+    </div>
     <div class="tabs" id="tabs"></div>
     <div class="term-wrap">
       <!-- 会话终端由 JS 动态创建并挂到 #termHost 下 -->
@@ -220,13 +230,24 @@
       <div class="kv"><span>主机数</span><span id="muHosts">—</span></div>
       <div class="kv"><span>自定义指令</span><span id="muPresets">—</span></div>
     </div>
-    <h3 class="sub-h">修改密码</h3>
-    <div class="grid2">
-      <label class="wide">当前密码<input id="pwOld" type="password" autocomplete="current-password" /></label>
-      <label>新密码<input id="pwNew" type="password" autocomplete="new-password" placeholder="至少 6 位" /></label>
-      <label>确认新密码<input id="pwNew2" type="password" autocomplete="new-password" /></label>
+
+    <!-- 游客专属：引导注册/登录 -->
+    <div id="muGuestBlock" class="guest-block hidden">
+      <p>你正在以<b>游客</b>身份使用，主机与自定义指令只保存在本浏览器。</p>
+      <p>注册一个账号即可设置密码、换设备同步、长期保存。</p>
+      <button id="muGoLogin" class="primary">注册 / 登录</button>
     </div>
-    <div id="pwMsg" class="form-msg"></div>
+
+    <div id="muPwBlock">
+      <h3 class="sub-h">修改密码</h3>
+      <div class="grid2">
+        <label class="wide">当前密码<input id="pwOld" type="password" autocomplete="current-password" /></label>
+        <label>新密码<input id="pwNew" type="password" autocomplete="new-password" placeholder="至少 6 位" /></label>
+        <label>确认新密码<input id="pwNew2" type="password" autocomplete="new-password" /></label>
+      </div>
+      <div id="pwMsg" class="form-msg"></div>
+    </div>
+
     <div class="modal-actions">
       <button id="btnLogout" class="ghost danger-text">退出登录</button>
       <span class="grow"></span>
@@ -258,6 +279,7 @@
       <div id="authMsg" class="form-msg"></div>
       <button id="authSubmit" class="primary auth-submit" type="submit">登录</button>
     </form>
+    <button id="btnGuest" class="guest-enter">不登录，先直接用</button>
     <p class="auth-hint" id="authHint">初始账号 <b>admin / admin888</b>，登录后请在「账号」里改密码</p>
   </div>
 </div>

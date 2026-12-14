@@ -50,9 +50,15 @@ def main():
 
         token = read_token()
         q = f"?token={token}" if token else ""
-        # ---------- 未登录时应停在登录页
+        # ---------- 未登录：默认会先进游客态，从提示条右侧进登录页
         cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{args.port}/{q}"})
-        time.sleep(2.5)
+        time.sleep(3.2)
+        entered_guest = cdp.eval(
+            "document.querySelector('#auth').classList.contains('hidden')")
+        if entered_guest:
+            check("未登录默认进入游客态（不拦截）", True, "")
+            cdp.eval("document.querySelector('#gbLogin').click(), true")
+            time.sleep(0.8)
         st = cdp.eval("""(() => {
           const a = document.querySelector('#auth');
           return {

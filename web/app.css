@@ -661,3 +661,54 @@ input:focus, select:focus, textarea:focus {
 }
 .preset-card.custom .mine:hover { background: #1c4a2c; }
 .preset-card.custom.active { border-color: var(--accent-2); }
+
+/* ============================================================
+   游客模式：顶部提示条 / 登录页入口 / 账号菜单引导
+   ============================================================ */
+.guest-bar {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 12px;
+  background: linear-gradient(90deg, #2a2416, #1c2136);
+  border-bottom: 1px solid #4a3f22;
+  font-size: 12px; color: #e8d9a8;
+}
+.guest-bar .gb-icon { color: #f0c040; font-size: 13px; }
+.guest-bar .gb-text b { color: #ffe08a; font-weight: 600; }
+.guest-bar .grow { flex: 1; }
+.guest-bar .gb-btn {
+  padding: 4px 11px; font-size: 12px;
+  background: #f0c040; border-color: #f0c040; color: #1a1408; font-weight: 600;
+  border-radius: 6px;
+}
+.guest-bar .gb-btn:hover { background: #ffd45c; border-color: #ffd45c; }
+.guest-bar .gb-close {
+  padding: 0 6px; background: transparent; border: none;
+  color: #b9a97a; font-size: 15px; line-height: 1;
+}
+.guest-bar .gb-close:hover { color: #ffe08a; background: transparent; }
+
+/* 登录页上的「不登录」入口：弱化成次级按钮 */
+.guest-enter {
+  width: 100%; margin-top: 10px; padding: 10px;
+  background: transparent; border: 1px dashed #3a4a63;
+  color: #9fb2cc; font-size: 13px; border-radius: 8px;
+}
+.guest-enter:hover { border-color: var(--accent); color: var(--fg); background: #182234; }
+
+/* 账号菜单里的游客引导块 */
+.guest-block {
+  margin-top: 16px; padding: 12px 13px;
+  background: #201c12; border: 1px solid #4a3f22; border-radius: 9px;
+  font-size: 12px; line-height: 1.7; color: #d8cba0;
+}
+.guest-block p { margin: 0 0 6px; }
+.guest-block p:last-of-type { margin-bottom: 10px; }
+.guest-block b { color: #ffe08a; }
+.guest-block button { width: 100%; padding: 9px; font-size: 13px; }
+
+@media (max-width: 900px), ((pointer: coarse) and (max-width: 1100px)) {
+  .guest-bar { padding: 8px 10px; font-size: 11px; gap: 6px; }
+  .guest-bar .gb-btn { padding: 6px 10px; font-size: 11px; }
+  .guest-bar .gb-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .guest-enter { padding: 12px; }
+}
